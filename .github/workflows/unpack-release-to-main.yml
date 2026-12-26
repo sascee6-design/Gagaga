@@ -24,6 +24,7 @@ jobs:
           gh release download Zero --dir /tmp/gagaga_release --clobber
           cp /tmp/gagaga_release/Chibi_pretty.blend .
           unzip -q -o /tmp/gagaga_release/Chibi-main.zip -d /tmp/gagaga_release/
+          rm -rf /tmp/gagaga_release/Chibi-main/.github/workflows
           cp -r /tmp/gagaga_release/Chibi-main/. .
           rm -rf /tmp/gagaga_release
 
