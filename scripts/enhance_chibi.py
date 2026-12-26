@@ -63,8 +63,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--out-dir", default=".")
     p.add_argument("--name", default="Chibi_pretty")
     p.add_argument("--voxel-size", type=float, default=0.12)
-    p.add_argument("--smooth-factor", type=float, default=0.25)
-    p.add_argument("--smooth-iterations", type=int, default=2)
+    p.add_argument("--smooth-factor", type=float, default=0.35)
+    p.add_argument("--smooth-iterations", type=int, default=5)
     p.add_argument("--texture-size", type=int, default=8192)
     p.add_argument("--bake-samples", type=int, default=8)
     p.add_argument("--render-samples", type=int, default=96)
@@ -192,9 +192,9 @@ def paint_skin_colors(obj: bpy.types.Object) -> dict:
     painted["cheek_right"] = apply_blob((3.15, -6.1, 63.8), (1.55, 2.2, 1.05), BLUSH_CORE, 0.74)
     painted["eyelids"] = apply_blob((-2.4, -5.9, 66.0), (1.1, 1.8, 0.55), EYELIDS, 0.28)
     painted["eyelids"] += apply_blob((2.4, -5.9, 66.0), (1.1, 1.8, 0.55), EYELIDS, 0.28)
-    painted["nose"] = apply_blob((0.05, -7.25, 63.95), (0.55, 0.9, 0.50), NOSE_TIP, 0.58)
-    painted["lips"] = apply_blob((0.0, -6.75, 62.75), (0.60, 1.0, 0.38), LIPS, 0.65)
-    painted["lip_core"] = apply_blob((0.0, -6.80, 62.75), (0.35, 0.8, 0.22), LIP_CORE, 0.35)
+    painted["nose"] = apply_blob((0.0, -7.28, 63.95), (0.42, 0.85, 0.38), NOSE_TIP, 0.72)
+    painted["lips"] = apply_blob((0.0, -6.75, 62.75), (0.72, 1.0, 0.32), LIPS, 0.78)
+    painted["lip_core"] = apply_blob((0.0, -6.82, 62.73), (0.48, 0.85, 0.14), LIP_CORE, 0.62)
     painted["beauty_mark"] = apply_blob((1.75, -6.85, 63.08), (0.13, 0.26, 0.13), BEAUTY_MARK, 0.55)
 
     # 2026 Dewy Glass Skin roughness zones:
@@ -225,12 +225,12 @@ def paint_skin_colors(obj: bpy.types.Object) -> dict:
     # Butterfly freckles distribution across the cheekbones and upper nose bridge.
     # Explicitly excludes the philtrum and upper lip zone so it never clusters like dirt or a mustache.
     rng = np.random.default_rng(42)
-    n_cheeks = 85
+    n_cheeks = 48
     side = rng.choice([-1.0, 1.0], size=n_cheeks)
-    x_cheeks = side * rng.uniform(1.3, 4.3, size=n_cheeks)
-    z_cheeks = rng.uniform(63.9, 65.3, size=n_cheeks)
+    x_cheeks = side * rng.uniform(1.5, 4.1, size=n_cheeks)
+    z_cheeks = rng.uniform(64.0, 65.2, size=n_cheeks)
 
-    n_nose = 30
+    n_nose = 14
     x_nose = rng.normal(0.0, 0.40, size=n_nose)
     z_nose = rng.uniform(64.3, 65.4, size=n_nose)
 
@@ -256,7 +256,7 @@ def paint_skin_colors(obj: bpy.types.Object) -> dict:
         dist = np.sqrt((dx**2 + dz**2).min(axis=1))
         # Mask out vertices directly on the philtrum/lip zone
         philtrum_mask = (np.abs(fv[:, 0]) < 1.0) & (fv[:, 2] < 63.85)
-        weights = 0.28 * np.exp(-((dist / 0.11) ** 2))
+        weights = 0.18 * np.exp(-((dist / 0.085) ** 2))
         weights[philtrum_mask] = 0.0
         freckle = hex_srgb_to_linear(FRECKLE)
         colors[face_mask] = (
@@ -341,11 +341,11 @@ def _skin_bsdf_values(bsdf) -> None:
     set_input(bsdf, "Specular Tint", (1.0, 0.96, 0.92, 1.0))
     set_input(bsdf, "Subsurface Weight", 0.46)
     set_input(bsdf, "Subsurface Radius", (2.2, 1.1, 0.65))
-    set_input(bsdf, "Sheen Weight", 0.28)
-    set_input(bsdf, "Sheen Roughness", 0.48)
-    set_input(bsdf, "Sheen Tint", (1.0, 0.85, 0.78, 1.0))
-    set_input(bsdf, "Coat Weight", 0.12)
-    set_input(bsdf, "Coat Roughness", 0.32)
+    set_input(bsdf, "Sheen Weight", 0.16)
+    set_input(bsdf, "Sheen Roughness", 0.52)
+    set_input(bsdf, "Sheen Tint", (1.0, 0.88, 0.82, 1.0))
+    set_input(bsdf, "Coat Weight", 0.05)
+    set_input(bsdf, "Coat Roughness", 0.38)
 
 
 def build_source_material(obj: bpy.types.Object) -> bpy.types.Material:
@@ -766,9 +766,9 @@ def render_previews(obj, preview_dir: Path, name: str, samples: int, width: int)
     world = bpy.data.worlds.get("PrettyWorld") or bpy.data.worlds.new("PrettyWorld")
     world.use_nodes = True
     world.node_tree.nodes["Background"].inputs[0].default_value = tuple(
-        hex_srgb_to_linear("#EFD9D4")
+        hex_srgb_to_linear("#5E5B63")
     )
-    world.node_tree.nodes["Background"].inputs[1].default_value = 0.5
+    world.node_tree.nodes["Background"].inputs[1].default_value = 0.42
     scene.world = world
 
     temp_objects = []
@@ -778,19 +778,19 @@ def render_previews(obj, preview_dir: Path, name: str, samples: int, width: int)
     floor_mat = bpy.data.materials.new("PreviewFloor")
     floor_mat.use_nodes = True
     floor_bsdf = floor_mat.node_tree.nodes["Principled BSDF"]
-    floor_bsdf.inputs["Base Color"].default_value = tuple(hex_srgb_to_linear("#F6E3DE"))
+    floor_bsdf.inputs["Base Color"].default_value = tuple(hex_srgb_to_linear("#75717B"))
     floor_bsdf.inputs["Roughness"].default_value = 0.95
     floor.data.materials.append(floor_mat)
     temp_objects.append(floor)
 
     temp_objects.append(
-        _add_area_light("KeyLight", (-24, -34, 66), (0, 0, 40), 21000, 34, (1.0, 0.96, 0.92))
+        _add_area_light("KeyLight", (-24, -34, 66), (0, 0, 40), 24000, 30, (1.0, 0.96, 0.92))
     )
     temp_objects.append(
-        _add_area_light("FillLight", (30, -26, 40), (0, 0, 38), 7500, 28, (0.94, 0.97, 1.0))
+        _add_area_light("FillLight", (30, -26, 40), (0, 0, 38), 5500, 28, (0.90, 0.95, 1.0))
     )
     temp_objects.append(
-        _add_area_light("RimLight", (4, 34, 78), (0, 0, 52), 16000, 26, (1.0, 0.9, 0.9))
+        _add_area_light("RimLight", (8, 32, 74), (0, 0, 48), 34000, 20, (0.95, 0.97, 1.0))
     )
 
     cam_data = bpy.data.cameras.new("PreviewCamera")

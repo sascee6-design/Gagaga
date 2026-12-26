@@ -247,6 +247,53 @@ def build_eye_material(tex_path: Path, is_left: bool) -> bpy.types.Material:
         if "Alpha" in bsdf.inputs:
             links.new(tex_node.outputs["Alpha"], bsdf.inputs["Alpha"])
 
+        # Separate matte desaturated eyelashes from glossy warm iris/cornea
+        sep = nodes.new("ShaderNodeSeparateColor")
+        sep.mode = "HSV"
+        sep.location = (-180, -140)
+        links.new(tex_node.outputs["Color"], sep.inputs["Color"])
+
+        iris_mask = nodes.new("ShaderNodeMapRange")
+        iris_mask.clamp = True
+        iris_mask.location = (-10, -140)
+        set_input(iris_mask, "From Min", 0.14)
+        set_input(iris_mask, "From Max", 0.30)
+        set_input(iris_mask, "To Min", 0.0)
+        set_input(iris_mask, "To Max", 1.0)
+        links.new(sep.outputs["Green"], iris_mask.inputs["Value"])  # HSV Saturation
+
+        rough_map = nodes.new("ShaderNodeMapRange")
+        rough_map.clamp = True
+        rough_map.location = (180, -80)
+        set_input(rough_map, "From Min", 0.0)
+        set_input(rough_map, "From Max", 1.0)
+        set_input(rough_map, "To Min", 0.62)  # matte eyelashes
+        set_input(rough_map, "To Max", 0.05)  # glossy iris/cornea
+        links.new(iris_mask.outputs["Result"], rough_map.inputs["Value"])
+        links.new(rough_map.outputs["Result"], bsdf.inputs["Roughness"])
+
+        coat_map = nodes.new("ShaderNodeMapRange")
+        coat_map.clamp = True
+        coat_map.location = (180, -280)
+        set_input(coat_map, "From Min", 0.0)
+        set_input(coat_map, "From Max", 1.0)
+        set_input(coat_map, "To Min", 0.0)   # no clearcoat on lashes
+        set_input(coat_map, "To Max", 0.92)  # crisp cornea clearcoat
+        links.new(iris_mask.outputs["Result"], coat_map.inputs["Value"])
+        if "Coat Weight" in bsdf.inputs:
+            links.new(coat_map.outputs["Result"], bsdf.inputs["Coat Weight"])
+
+        spec_map = nodes.new("ShaderNodeMapRange")
+        spec_map.clamp = True
+        spec_map.location = (180, -480)
+        set_input(spec_map, "From Min", 0.0)
+        set_input(spec_map, "From Max", 1.0)
+        set_input(spec_map, "To Min", 0.25)
+        set_input(spec_map, "To Max", 0.72)
+        links.new(iris_mask.outputs["Result"], spec_map.inputs["Value"])
+        if "Specular IOR Level" in bsdf.inputs:
+            links.new(spec_map.outputs["Result"], bsdf.inputs["Specular IOR Level"])
+
     return mat
 
 
