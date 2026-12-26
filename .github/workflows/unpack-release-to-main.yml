@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 jobs:
-  unpack:
+  rename-scripts:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main
@@ -16,23 +16,13 @@ jobs:
           ref: main
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download and unpack release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Replace lowercase scripts with uploaded versions
         run: |
-          mkdir -p /tmp/gagaga_release
-          gh release download Zero --dir /tmp/gagaga_release --clobber
-          cp /tmp/gagaga_release/Chibi_pretty.blend .
-          unzip -q -o /tmp/gagaga_release/Chibi-main.zip -d /tmp/gagaga_release/
-          rm -rf /tmp/gagaga_release/Chibi-main/.github/workflows
-          cp -r /tmp/gagaga_release/Chibi-main/. .
-          rm -rf /tmp/gagaga_release
-
-      - name: Commit and push to main
-        run: |
+          mv -f "scripts/Build Anime Eyes.py" "scripts/build_anime_eyes.py"
+          mv -f "scripts/Enhance Chibi.py" "scripts/enhance_chibi.py"
+          mv -f "scripts/Process Eye Textures.py" "scripts/process_eye_textures.py"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git add -f Chibi_pretty.blend
-          git diff --cached --quiet || git commit -m "Unpack release Zero files and add Chibi_pretty.blend"
+          git diff --cached --quiet || git commit -m "Apply visual & shader enhancements (keep 8K lossless, full mesh)"
           git push origin main
