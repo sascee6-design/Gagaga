@@ -1,4 +1,4 @@
-name: Build & Publish Release v0.2.0 (8K Lossless)
+name: Build & Publish Release v0.3.0 (8K Lossless)
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 jobs:
-  build-v020:
+  build-v030:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -55,10 +55,6 @@ jobs:
           done
           exit 1
 
-      - name: Process lossless anti-aliased eye textures
-        run: |
-          python3 scripts/process_eye_textures.py
-
       - name: Download base Chibi_pretty.blend from release Zero and export STL
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -71,7 +67,7 @@ jobs:
             --python-expr "import bpy; bpy.ops.wm.stl_export(filepath='/tmp/chibi_in/Chibi_full.stl')"
           ls -lh /tmp/chibi_in/Chibi_full.stl
 
-      - name: Rebuild Chibi_pretty 8K Lossless with visual enhancements
+      - name: Rebuild Chibi_pretty 8K Lossless (Laplacian thigh smooth + satin porcelain skin)
         run: |
           set -euo pipefail
           xvfb-run -a -s "-screen 0 1024x768x24" "$BLENDER" \
@@ -87,9 +83,8 @@ jobs:
             --bake-samples 8 \
             --render-samples 96 \
             --render-width 1000
-          ls -lh /tmp/chibi_out/
 
-      - name: Build anime eyes & blink morphs on updated 8K blend
+      - name: Build 4K+ reference-matched anime eyes & forward blink morphs
         run: |
           set -euo pipefail
           xvfb-run -a -s "-screen 0 1024x768x24" "$BLENDER" \
@@ -101,7 +96,6 @@ jobs:
             --textures textures \
             --preview-dir /tmp/chibi_out/preview \
             --render-samples 64
-          ls -lh /tmp/chibi_out/ /tmp/chibi_out/preview/
 
       - name: Package lossless 8K textures & previews
         run: |
@@ -113,28 +107,27 @@ jobs:
           cp /tmp/chibi_out/Chibi_pretty*.json /tmp/release_assets/ 2>/dev/null || true
           (cd /tmp/chibi_out && zip -r -0 /tmp/release_assets/Chibi_pretty_8K_Textures_Lossless.zip textures/ || true)
           (cd /tmp/chibi_out && zip -r -0 /tmp/release_assets/Chibi_pretty_Previews.zip preview/ || true)
-          ls -lh /tmp/release_assets/
 
-      - name: Publish Release v0.2.0
+      - name: Publish Release v0.3.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if gh release view v0.2.0 >/dev/null 2>&1; then
-            gh release upload v0.2.0 /tmp/release_assets/* --clobber
+          if gh release view v0.3.0 >/dev/null 2>&1; then
+            gh release upload v0.3.0 /tmp/release_assets/* --clobber
           else
-            gh release create v0.2.0 /tmp/release_assets/* \
+            gh release create v0.3.0 /tmp/release_assets/* \
               --target main \
-              --title "Chibi Pretty v0.2.0 — 8K Lossless Visual Enhancements" \
-              --notes "Пересобрано в 8K (8192x8192) без сжатия с полной плотностью сетки: улучшены альфа-маска и разделение материалов глаз (матовые ресницы / глянцевая радужка), сглаживание (smooth_iterations=5), веснушки, нос/губы, локализованный блеск кожи и контрастный студийный свет с RimLight."
+              --title "Chibi Pretty v0.3.0 — 8K Lossless + 4K+ Eyes Remaster" \
+              --notes "Пересобрано в 8K (8192x8192) без сжатия с полной плотностью сетки: новые 4K+ текстуры глаз по референсу (без лишних полос и артефактов), выдвинутый вперёд морф моргания, единый тёмный студийный фон для всех рендеров, Laplacian Smooth на бёдрах и улучшенная фарфоровая кожа."
           fi
 
-      - name: Update preview PNGs and eye textures in main (no model binaries)
+      - name: Update preview PNGs in main (no model binaries)
         run: |
           set -euo pipefail
           cp /tmp/chibi_out/preview/*.png preview/ 2>/dev/null || true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add preview/ textures/eye_open_L.png textures/eye_open_R.png textures/eye_closed.png
-          git diff --cached --quiet || git commit -m "Update previews and lossless eye textures from v0.2.0"
+          git add preview/
+          git diff --cached --quiet || git commit -m "Update previews from v0.3.0"
           git push origin main
