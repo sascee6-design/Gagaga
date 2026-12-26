@@ -1,4 +1,4 @@
-name: Unpack release Zero to main
+name: Build & Publish Release v0.2.0 (8K Lossless)
 
 on:
   workflow_dispatch:
@@ -7,8 +7,9 @@ permissions:
   contents: write
 
 jobs:
-  rename-scripts:
-    runs-on: ubuntu-latest
+  build-v020:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -16,13 +17,124 @@ jobs:
           ref: main
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Replace lowercase scripts with uploaded versions
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
         run: |
-          mv -f "scripts/Build Anime Eyes.py" "scripts/build_anime_eyes.py"
-          mv -f "scripts/Enhance Chibi.py" "scripts/enhance_chibi.py"
-          mv -f "scripts/Process Eye Textures.py" "scripts/process_eye_textures.py"
+          python -m pip install --upgrade pip
+          python -m pip install "numpy>=1.26,<3" "pillow>=10,<12" "scipy>=1.11,<2"
+
+      - name: Install Blender system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl xz-utils xvfb libdbus-1-3 libegl1 libgl1 libglx-mesa0 \
+            libice6 libsm6 libx11-6 libxcursor1 libxext6 libxfixes3 \
+            libxi6 libxkbcommon0 libxrender1 libxxf86vm1 zip unzip
+
+      - name: Download Blender 4.2.0
+        run: |
+          set -euo pipefail
+          BLENDER_DIR="$RUNNER_TEMP/blender"
+          ARCHIVE="$RUNNER_TEMP/blender.tar.xz"
+          mkdir -p "$BLENDER_DIR"
+          URLS=(
+            "https://mirror.clarkson.edu/blender/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz"
+            "https://ftp.nluug.nl/pub/graphics/blender/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz"
+            "https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz"
+          )
+          for u in "${URLS[@]}"; do
+            if curl --fail --location --retry 2 --connect-timeout 15 "$u" --output "$ARCHIVE"; then
+              tar -xJf "$ARCHIVE" --strip-components=1 -C "$BLENDER_DIR"
+              echo "BLENDER=$BLENDER_DIR/blender" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          exit 1
+
+      - name: Process lossless anti-aliased eye textures
+        run: |
+          python3 scripts/process_eye_textures.py
+
+      - name: Download base Chibi_pretty.blend from release Zero and export STL
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/chibi_in /tmp/chibi_out/preview /tmp/chibi_out/textures
+          gh release download Zero -p "Chibi_pretty.blend" --dir /tmp/chibi_in --clobber
+          xvfb-run -a -s "-screen 0 1024x768x24" "$BLENDER" \
+            --background --factory-startup -noaudio /tmp/chibi_in/Chibi_pretty.blend \
+            --python-expr "import bpy; bpy.ops.wm.stl_export(filepath='/tmp/chibi_in/Chibi_full.stl')"
+          ls -lh /tmp/chibi_in/Chibi_full.stl
+
+      - name: Rebuild Chibi_pretty 8K Lossless with visual enhancements
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s "-screen 0 1024x768x24" "$BLENDER" \
+            --background --factory-startup -noaudio \
+            --python scripts/enhance_chibi.py -- \
+            --input /tmp/chibi_in/Chibi_full.stl \
+            --out-dir /tmp/chibi_out \
+            --name Chibi_pretty \
+            --voxel-size 0.12 \
+            --smooth-factor 0.35 \
+            --smooth-iterations 5 \
+            --texture-size 8192 \
+            --bake-samples 8 \
+            --render-samples 96 \
+            --render-width 1000
+          ls -lh /tmp/chibi_out/
+
+      - name: Build anime eyes & blink morphs on updated 8K blend
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s "-screen 0 1024x768x24" "$BLENDER" \
+            --background --factory-startup -noaudio \
+            --python scripts/build_anime_eyes.py -- \
+            --blend /tmp/chibi_out/Chibi_pretty.blend \
+            --out /tmp/chibi_out/Chibi_pretty_eyes.blend \
+            --out-glb /tmp/chibi_out/Chibi_pretty_eyes.glb \
+            --textures textures \
+            --preview-dir /tmp/chibi_out/preview \
+            --render-samples 64
+          ls -lh /tmp/chibi_out/ /tmp/chibi_out/preview/
+
+      - name: Package lossless 8K textures & previews
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release_assets
+          cp /tmp/chibi_out/Chibi_pretty*.blend /tmp/release_assets/ 2>/dev/null || true
+          cp /tmp/chibi_out/Chibi_pretty*.glb /tmp/release_assets/ 2>/dev/null || true
+          cp /tmp/chibi_out/Chibi_pretty*.stl /tmp/release_assets/ 2>/dev/null || true
+          cp /tmp/chibi_out/Chibi_pretty*.json /tmp/release_assets/ 2>/dev/null || true
+          (cd /tmp/chibi_out && zip -r -0 /tmp/release_assets/Chibi_pretty_8K_Textures_Lossless.zip textures/ || true)
+          (cd /tmp/chibi_out && zip -r -0 /tmp/release_assets/Chibi_pretty_Previews.zip preview/ || true)
+          ls -lh /tmp/release_assets/
+
+      - name: Publish Release v0.2.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view v0.2.0 >/dev/null 2>&1; then
+            gh release upload v0.2.0 /tmp/release_assets/* --clobber
+          else
+            gh release create v0.2.0 /tmp/release_assets/* \
+              --target main \
+              --title "Chibi Pretty v0.2.0 — 8K Lossless Visual Enhancements" \
+              --notes "Пересобрано в 8K (8192x8192) без сжатия с полной плотностью сетки: улучшены альфа-маска и разделение материалов глаз (матовые ресницы / глянцевая радужка), сглаживание (smooth_iterations=5), веснушки, нос/губы, локализованный блеск кожи и контрастный студийный свет с RimLight."
+          fi
+
+      - name: Update preview PNGs and eye textures in main (no model binaries)
+        run: |
+          set -euo pipefail
+          cp /tmp/chibi_out/preview/*.png preview/ 2>/dev/null || true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git diff --cached --quiet || git commit -m "Apply visual & shader enhancements (keep 8K lossless, full mesh)"
+          git add preview/ textures/eye_open_L.png textures/eye_open_R.png textures/eye_closed.png
+          git diff --cached --quiet || git commit -m "Update previews and lossless eye textures from v0.2.0"
           git push origin main
