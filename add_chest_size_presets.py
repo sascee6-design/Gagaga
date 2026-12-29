@@ -4,6 +4,8 @@ add_chest_size_presets.py
 =========================
 Adds 8 symmetric, switchable Shape Keys (Morph Targets: Size_0 .. Size_7)
 for stylized mannequin upper-torso proportions inside Blender 4.2 - 5.3+.
+Includes auto-scaled camera framing from real world bounding box,
+3-point studio lighting, neutral studio world background, and 4x2 contact sheet.
 """
 
 from __future__ import annotations
@@ -89,7 +91,7 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace) ->
     basis_co = basis_co.reshape((nv, 3))
 
     left_a, right_a, radius, height = detect_anchors(basis_co, args)
-    print(f"[PRESETS] height={height:.4f}m | L={left_a.tolist()} | R={right_a.tolist()} | radius={radius:.4f}m")
+    print(f"[PRESETS] height={height:.4f} | L={left_a.tolist()} | R={right_a.tolist()} | radius={radius:.4f}")
 
     dl2 = np.sum((basis_co - left_a[None, :]) ** 2, axis=1)
     dr2 = np.sum((basis_co - right_a[None, :]) ** 2, axis=1)
@@ -130,12 +132,92 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace) ->
 
     mesh.update()
     return {
-        "height_m": round(height, 5),
+        "height_units": round(height, 5),
         "left_anchor": [round(float(x), 5) for x in left_a],
         "right_anchor": [round(float(x), 5) for x in right_a],
-        "radius_m": round(float(radius), 5),
+        "radius_units": round(float(radius), 5),
         "presets": created,
     }
+
+
+def setup_studio_world_and_lights(scene: bpy.types.Scene, target: Vector, height: float) -> None:
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("StudioWorld")
+    world = scene.world
+    world.use_nodes = True
+    nt = world.node_tree
+    nt.nodes.clear()
+    bg = nt.nodes.new("ShaderNodeBackground")
+    bg.inputs["Color"].default_value = (0.76, 0.78, 0.82, 1.0)
+    bg.inputs["Strength"].default_value = 0.65
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+
+    for o in list(bpy.data.objects):
+        if o.type == "LIGHT" and o.name.startswith("PresetLight_"):
+            bpy.data.objects.remove(o, do_unlink=True)
+
+    s2 = max(height, 1e-3) ** 2
+    specs = [
+        ("PresetLight_Key", Vector((-0.85 * height, -1.25 * height, 0.60 * height)), 1.2 * height, 115.0 * s2, (1.0, 0.97, 0.93)),
+        ("PresetLight_Fill", Vector((1.10 * height, -0.90 * height, 0.30 * height)), 1.4 * height, 55.0 * s2, (0.90, 0.94, 1.0)),
+        ("PresetLight_Rim", Vector((0.65 * height, 1.15 * height, 0.80 * height)), 1.1 * height, 85.0 * s2, (0.96, 0.98, 1.0)),
+    ]
+    for name, offset, size, energy, color in specs:
+        ld = bpy.data.lights.new(name, type="AREA")
+        ld.shape = "DISK"
+        ld.size = size
+        ld.energy = energy
+        ld.color = color
+        lo = bpy.data.objects.new(name, ld)
+        scene.collection.objects.link(lo)
+        lo.location = target + offset
+        lo.rotation_euler = (target - lo.location).to_track_quat("-Z", "Y").to_euler()
+
+
+def build_contact_sheet(preview_dir: Path, names: list[str]) -> Path:
+    cols, rows = 4, 2
+    tile_w, tile_h = 480, 480
+    sheet_path = preview_dir / "Size_0_to_7_sheet.png"
+
+    try:
+        from PIL import Image, ImageDraw
+        canvas = Image.new("RGB", (cols * tile_w, rows * tile_h), (238, 240, 244))
+        draw = ImageDraw.Draw(canvas)
+        for idx, name in enumerate(names):
+            r, c = divmod(idx, cols)
+            img = Image.open(preview_dir / f"{name}.png").convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+            x0, y0 = c * tile_w, r * tile_h
+            canvas.paste(img, (x0, y0))
+            draw.rectangle([x0 + 8, y0 + 8, x0 + 180, y0 + 36], fill=(24, 28, 36))
+            draw.text((x0 + 16, y0 + 14), f"{name} ({PRESET_SCALES[name]:+.2f})", fill=(255, 255, 255))
+        canvas.save(sheet_path, compress_level=6)
+        print(f"[PRESETS] Contact sheet saved (PIL): {sheet_path}")
+        return sheet_path
+    except Exception as exc:
+        print(f"[PRESETS] PIL unavailable ({exc}), building contact sheet via numpy/Blender...")
+
+    out_w, out_h = cols * tile_w, rows * tile_h
+    buf = np.ones((out_h, out_w, 4), dtype=np.float32)
+    buf[:, :, :3] = 0.92
+    for idx, name in enumerate(names):
+        im = bpy.data.images.load(str(preview_dir / f"{name}.png"), check_existing=False)
+        im.scale(tile_w, tile_h)
+        px = np.array(im.pixels[:], dtype=np.float32).reshape((tile_h, tile_w, 4))
+        bpy.data.images.remove(im)
+        r, c = divmod(idx, cols)
+        y0 = (rows - 1 - r) * tile_h
+        x0 = c * tile_w
+        buf[y0:y0 + tile_h, x0:x0 + tile_w, :] = px
+
+    out_img = bpy.data.images.new("SizeSheet", width=out_w, height=out_h, alpha=False)
+    out_img.pixels.foreach_set(buf.ravel())
+    out_img.filepath_raw = str(sheet_path)
+    out_img.file_format = "PNG"
+    out_img.save()
+    bpy.data.images.remove(out_img)
+    print(f"[PRESETS] Contact sheet saved (Blender): {sheet_path}")
+    return sheet_path
 
 
 def render_previews(obj: bpy.types.Object, preview_dir: Path, samples: int, res: int) -> None:
@@ -150,21 +232,45 @@ def render_previews(obj: bpy.types.Object, preview_dir: Path, samples: int, res:
         scene.cycles.denoiser = "OPENIMAGEDENOISE"
     except Exception:
         pass
+    try:
+        scene.view_settings.view_transform = "AgX"
+        scene.view_settings.look = "AgX - Medium High Contrast"
+    except Exception:
+        scene.view_settings.view_transform = "Filmic"
+        scene.view_settings.look = "None"
+    scene.view_settings.exposure = 0.0
+
     scene.render.resolution_x = scene.render.resolution_y = res
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.compression = 0
+    scene.render.film_transparent = False
 
-    if scene.camera is None:
-        cam_d = bpy.data.cameras.new("PresetCam")
-        cam_d.lens = 55.0
-        cam_o = bpy.data.objects.new("PresetCam", cam_d)
-        scene.collection.objects.link(cam_o)
-        cam_o.location = Vector((-0.28, -1.05, 0.56))
-        cam_o.rotation_euler = (Vector((0.0, 0.0, 0.51)) - cam_o.location).to_track_quat("-Z", "Y").to_euler()
-        scene.camera = cam_o
+    corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    xs = [c.x for c in corners]
+    ys = [c.y for c in corners]
+    zs = [c.z for c in corners]
+    cx = 0.5 * (min(xs) + max(xs))
+    cy = 0.5 * (min(ys) + max(ys))
+    z_min, z_max = min(zs), max(zs)
+    height = max(z_max - z_min, 1e-3)
+
+    target = Vector((cx, cy, z_min + 0.65 * height))
+    setup_studio_world_and_lights(scene, target, height)
+
+    cam_d = bpy.data.cameras.new("PresetCam")
+    cam_d.lens = 55.0
+    cam_d.clip_start = 0.001 * height
+    cam_d.clip_end = 100.0 * height
+    cam_o = bpy.data.objects.new("PresetCam", cam_d)
+    scene.collection.objects.link(cam_o)
+    cam_o.location = Vector((cx - 0.34 * height, cy - 0.92 * height, z_min + 0.69 * height))
+    cam_o.rotation_euler = (target - cam_o.location).to_track_quat("-Z", "Y").to_euler()
+    scene.camera = cam_o
+    print(f"[PRESETS] Camera at {tuple(round(v, 3) for v in cam_o.location)} -> target {tuple(round(v, 3) for v in target)} (height={height:.3f})")
 
     keys = obj.data.shape_keys.key_blocks
-    for name in PRESET_SCALES:
+    names = list(PRESET_SCALES.keys())
+    for name in names:
         for kb in keys:
             if kb.name != "Basis":
                 kb.value = 0.0
@@ -176,6 +282,8 @@ def render_previews(obj: bpy.types.Object, preview_dir: Path, samples: int, res:
     for kb in keys:
         if kb.name != "Basis":
             kb.value = 0.0
+
+    build_contact_sheet(preview_dir, names)
 
 
 def main() -> None:
