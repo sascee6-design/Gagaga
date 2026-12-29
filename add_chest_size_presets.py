@@ -4,7 +4,8 @@ add_chest_size_presets.py
 =========================
 Adds 8 symmetric, switchable Shape Keys (Morph Targets: Size_0 .. Size_7)
 for stylized mannequin upper-torso proportions inside Blender 4.2 - 5.3+.
-Includes auto-scaled camera framing from real world bounding box,
+Uses continuous weighted blending across X=0 (zero midline seam/pinch),
+smoothstep region masking, auto-scaled camera framing from real world bbox,
 3-point studio lighting, neutral studio world background, and 4x2 contact sheet.
 """
 
@@ -30,6 +31,11 @@ PRESET_SCALES = {
     "Size_6": 0.40,
     "Size_7": 0.55,
 }
+
+
+def smoothstep01(t: np.ndarray) -> np.ndarray:
+    t = np.clip(t, 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
 
 
 def parse_args() -> argparse.Namespace:
@@ -98,22 +104,27 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace) ->
     wl = np.exp(-dl2 / (2.0 * radius * radius)).astype(np.float32)
     wr = np.exp(-dr2 / (2.0 * radius * radius)).astype(np.float32)
 
-    front_mask = np.clip((-basis_co[:, 1] - (left_a[1] + 0.055 * height)) / (0.045 * height), 0.0, 1.0)
-    z_low = np.clip((basis_co[:, 2] - (left_a[2] - 0.11 * height)) / (0.05 * height), 0.0, 1.0)
-    z_high = np.clip(((left_a[2] + 0.10 * height) - basis_co[:, 2]) / (0.05 * height), 0.0, 1.0)
-    arm_cut = np.clip((0.18 * height - np.abs(basis_co[:, 0])) / (0.05 * height), 0.0, 1.0)
+    front_mask = smoothstep01((-basis_co[:, 1] - (left_a[1] + 0.055 * height)) / (0.045 * height))
+    z_low = smoothstep01((basis_co[:, 2] - (left_a[2] - 0.085 * height)) / (0.055 * height))
+    z_high = smoothstep01(((left_a[2] + 0.095 * height) - basis_co[:, 2]) / (0.05 * height))
+    arm_cut = smoothstep01((0.18 * height - np.abs(basis_co[:, 0])) / (0.05 * height))
     region_mask = front_mask * z_low * z_high * arm_cut
 
-    use_left = (wl >= wr)[:, None]
-    anchor_per_v = np.where(use_left, left_a[None, :], right_a[None, :])
-    w = (np.maximum(wl, wr) * region_mask).astype(np.float32)
-    w[w < 1e-3] = 0.0
+    w_sum = (wl + wr + 1e-12).astype(np.float32)
+    blend_l = (wl / w_sum)[:, None]
+    blend_r = (wr / w_sum)[:, None]
+    vec_l = basis_co - left_a[None, :]
+    vec_r = basis_co - right_a[None, :]
+    vec = blend_l * vec_l + blend_r * vec_r
+
+    w_env = np.minimum(1.0, wl + wr).astype(np.float32)
+    w = (w_env * region_mask).astype(np.float32)
+    w[w < 1e-4] = 0.0
 
     if mesh.shape_keys is None:
         obj.shape_key_add(name="Basis", from_mix=False)
 
     created = {}
-    vec = basis_co - anchor_per_v
     for name, scale_delta in PRESET_SCALES.items():
         if name in mesh.shape_keys.key_blocks:
             obj.shape_key_remove(mesh.shape_keys.key_blocks[name])
@@ -122,7 +133,7 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace) ->
 
         disp = vec * (scale_delta * w[:, None])
         disp[:, 1] += (-scale_delta * 0.018 * height) * w
-        disp[:, 2] += (-max(0.0, scale_delta) * 0.012 * height) * w
+        disp[:, 2] += (-max(0.0, scale_delta) * 0.010 * height) * w
 
         new_co = basis_co + disp
         sk.data.foreach_set("co", new_co.ravel())
@@ -136,6 +147,7 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace) ->
         "left_anchor": [round(float(x), 5) for x in left_a],
         "right_anchor": [round(float(x), 5) for x in right_a],
         "radius_units": round(float(radius), 5),
+        "blend_mode": "continuous_weighted_gaussian",
         "presets": created,
     }
 
