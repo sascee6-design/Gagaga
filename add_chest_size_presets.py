@@ -267,43 +267,88 @@ def detect_anchors(co: np.ndarray, args: argparse.Namespace) -> Tuple[np.ndarray
     return left_anchor, right_anchor, radius, height
 
 
-def compute_flat_ribcage_disp(basis_co: np.ndarray, left_a: np.ndarray, right_a: np.ndarray, radius: float, height: float) -> np.ndarray:
-    mid_x = np.abs(basis_co[:, 0]) < 0.025 * height
+def laplacian_smooth_masked(mesh: bpy.types.Mesh, co: np.ndarray, mask: np.ndarray, iterations: int = 36, lam: float = 0.55) -> np.ndarray:
+    """Fast pure-NumPy masked Laplacian smoothing on mesh edge adjacency (zero topology/UV change)."""
+    nv = len(co)
+    ne = len(mesh.edges)
+    if ne == 0 or iterations <= 0:
+        return co
+    edge_verts = np.empty(ne * 2, dtype=np.int32)
+    mesh.edges.foreach_get("vertices", edge_verts)
+    edge_verts = edge_verts.reshape((ne, 2))
+    u = edge_verts[:, 0]
+    v = edge_verts[:, 1]
+
+    deg = np.zeros(nv, dtype=np.float32)
+    np.add.at(deg, u, 1.0)
+    np.add.at(deg, v, 1.0)
+    deg = np.maximum(deg, 1.0)[:, None]
+
+    w = np.clip(mask, 0.0, 1.0)[:, None].astype(np.float32)
+    out = co.astype(np.float32).copy()
+    active = mask > 1e-4
+    if not np.any(active):
+        return out
+
+    for _ in range(iterations):
+        acc = np.zeros_like(out)
+        np.add.at(acc, u, out[v])
+        np.add.at(acc, v, out[u])
+        avg = acc / deg
+        out = out + (lam * w) * (avg - out)
+    return out
+
+
+def compute_flat_ribcage_disp(
+    mesh: bpy.types.Mesh,
+    basis_co: np.ndarray,
+    left_a: np.ndarray,
+    right_a: np.ndarray,
+    radius: float,
+    height: float,
+) -> np.ndarray:
+    """Builds a completely flat, smooth male/androgynous mannequin torso with zero overhang lip."""
+    mid_x = np.abs(basis_co[:, 0]) < 0.045 * height
     front_side = basis_co[:, 1] < 0.0
-    upper_ref = mid_x & front_side & (basis_co[:, 2] > left_a[2] + 0.055 * height) & (basis_co[:, 2] < left_a[2] + 0.095 * height)
-    lower_ref = mid_x & front_side & (basis_co[:, 2] > left_a[2] - 0.115 * height) & (basis_co[:, 2] < left_a[2] - 0.068 * height)
+    upper_ref = mid_x & front_side & (basis_co[:, 2] > left_a[2] + 0.068 * height) & (basis_co[:, 2] < left_a[2] + 0.110 * height)
+    lower_ref = mid_x & front_side & (basis_co[:, 2] > left_a[2] - 0.130 * height) & (basis_co[:, 2] < left_a[2] - 0.078 * height)
 
     if np.count_nonzero(upper_ref) >= 10 and np.count_nonzero(lower_ref) >= 10:
         z_hi = float(np.median(basis_co[upper_ref, 2]))
-        y_hi = float(np.percentile(basis_co[upper_ref, 1], 30.0))
+        y_hi = float(np.median(basis_co[upper_ref, 1]))
         z_lo = float(np.median(basis_co[lower_ref, 2]))
-        y_lo = float(np.percentile(basis_co[lower_ref, 1], 30.0))
+        y_lo = float(np.median(basis_co[lower_ref, 1]))
         slope = (y_hi - y_lo) / max(z_hi - z_lo, 1e-6)
         intercept = y_lo - slope * z_lo
     else:
         slope = 0.0
-        intercept = float(left_a[1] + 0.025 * height)
+        intercept = float(left_a[1] + 0.055 * height)
 
-    k_curve = 0.008 / max(height, 1e-4)
+    k_curve = 0.012 / max(height, 1e-4)
     y_target = slope * basis_co[:, 2] + intercept + k_curve * (basis_co[:, 0] ** 2)
 
-    sx = 1.05 * radius
-    sy = 1.35 * radius
-    sz = 1.15 * radius
-    dl2 = ((basis_co[:, 0] - left_a[0]) / sx) ** 2 + ((basis_co[:, 1] - left_a[1]) / sy) ** 2 + ((basis_co[:, 2] - left_a[2]) / sz) ** 2
-    dr2 = ((basis_co[:, 0] - right_a[0]) / sx) ** 2 + ((basis_co[:, 1] - right_a[1]) / sy) ** 2 + ((basis_co[:, 2] - right_a[2]) / sz) ** 2
-    w_flat = np.minimum(1.0, np.exp(-0.5 * dl2) + np.exp(-0.5 * dr2)).astype(np.float32)
+    front_mask = smoothstep01((-basis_co[:, 1] - (left_a[1] + 0.088 * height)) / (0.042 * height))
+    z_low = smoothstep01((basis_co[:, 2] - (left_a[2] - 0.105 * height)) / (0.042 * height))
+    z_high = smoothstep01(((left_a[2] + 0.105 * height) - basis_co[:, 2]) / (0.044 * height))
+    arm_cut = smoothstep01((0.150 * height - np.abs(basis_co[:, 0])) / (0.038 * height))
+    region = (front_mask * z_low * z_high * arm_cut).astype(np.float32)
 
-    front_mask = smoothstep01((-basis_co[:, 1] - (left_a[1] + 0.068 * height)) / (0.048 * height))
-    z_low = smoothstep01((basis_co[:, 2] - (left_a[2] - 0.092 * height)) / (0.048 * height))
-    z_high = smoothstep01(((left_a[2] + 0.098 * height) - basis_co[:, 2]) / (0.046 * height))
-    arm_cut = smoothstep01((0.165 * height - np.abs(basis_co[:, 0])) / (0.046 * height))
-    mask = (w_flat * front_mask * z_low * z_high * arm_cut).astype(np.float32)
+    co_flat = basis_co.copy()
+    dy = np.maximum(0.0, y_target - basis_co[:, 1]) * region
+    co_flat[:, 1] += dy
 
-    dy = np.maximum(0.0, y_target - basis_co[:, 1]) * mask
-    disp = np.zeros_like(basis_co, dtype=np.float32)
-    disp[:, 1] = dy
-    return disp
+    fold_band = smoothstep01((left_a[2] - basis_co[:, 2]) / (0.035 * height)) * region
+    pull_ratio = np.clip(dy / (0.08 * height), 0.0, 1.0)
+    co_flat[:, 2] += (0.030 * height) * fold_band * pull_ratio
+
+    smooth_mask = np.clip(region * 1.15, 0.0, 1.0)
+    co_flat = laplacian_smooth_masked(mesh, co_flat, smooth_mask, iterations=40, lam=0.60)
+
+    dy2 = np.maximum(0.0, y_target - co_flat[:, 1]) * (region * 0.65)
+    co_flat[:, 1] += dy2
+    co_flat = laplacian_smooth_masked(mesh, co_flat, smooth_mask, iterations=18, lam=0.50)
+
+    return (co_flat - basis_co).astype(np.float32)
 
 
 def add_ordered_mirror_shape_keys(obj: bpy.types.Object, args: argparse.Namespace, mirror_idx: np.ndarray | None) -> dict:
@@ -349,7 +394,7 @@ def add_ordered_mirror_shape_keys(obj: bpy.types.Object, args: argparse.Namespac
 
     created: Dict[str, dict] = {}
     ordered_names: List[str] = []
-    flat_disp = compute_flat_ribcage_disp(basis_co, left_a, right_a, radius, height)
+    flat_disp = compute_flat_ribcage_disp(mesh, basis_co, left_a, right_a, radius, height)
 
     for name, label, scale_delta in PRESET_DEFS:
         sk = obj.shape_key_add(name=name, from_mix=False)
