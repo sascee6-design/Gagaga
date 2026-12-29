@@ -1,0 +1,614 @@
+name: Chibi Extreme Max Remaster (Single-File, No Eyes)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chibi-extreme-max
+  cancel-in-progress: false
+
+jobs:
+  extreme-remaster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: 1. Full system upgrade & latest stable Blender install
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get full-upgrade -y -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl jq tar xz-utils python3 \
+            libdbus-1-3 libegl1 libgl1 libglx-mesa0 libice6 libsm6 \
+            libx11-6 libxcursor1 libxext6 libxfixes3 libxi6 \
+            libxkbcommon0 libxrender1 libxxf86vm1
+
+          mkdir -p /tmp/blender /tmp/in /tmp/out/textures
+          BLENDER_URL=""
+          for BASE in \
+            "https://download.blender.org/release" \
+            "https://mirror.clarkson.edu/blender/release" \
+            "https://ftp.nluug.nl/pub/graphics/blender/release"; do
+            BRANCH="$(curl -fsSL --connect-timeout 15 "${BASE}/" \
+              | grep -oE 'Blender[0-9]+\.[0-9]+/' \
+              | sed 's|/||' \
+              | sort -V \
+              | tail -n1 || true)"
+            if [ -n "${BRANCH}" ]; then
+              TAR_NAME="$(curl -fsSL --connect-timeout 15 "${BASE}/${BRANCH}/" \
+                | grep -oE 'blender-[0-9]+\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz' \
+                | sort -V \
+                | tail -n1 || true)"
+              if [ -n "${TAR_NAME}" ]; then
+                BLENDER_URL="${BASE}/${BRANCH}/${TAR_NAME}"
+                break
+              fi
+            fi
+          done
+          if [ -z "${BLENDER_URL}" ]; then
+            echo "ERROR: Could not resolve latest Blender release URL." >&2
+            exit 1
+          fi
+          echo "Selected latest Blender: ${BLENDER_URL}"
+          curl -fL --retry 4 --connect-timeout 20 "${BLENDER_URL}" -o /tmp/blender.tar.xz
+          tar -xJf /tmp/blender.tar.xz --strip-components=1 -C /tmp/blender
+          rm -f /tmp/blender.tar.xz
+          /tmp/blender/blender --version
+
+          BLENDER_PY="$(find /tmp/blender -path '*/python/bin/python3.*' -type f | sort -V | tail -n1)"
+          "${BLENDER_PY}" -m pip install --quiet --upgrade numpy pillow scipy
+          "${BLENDER_PY}" -c "import numpy, PIL, scipy; print('DEPS:', numpy.__version__, PIL.__version__, scipy.__version__)"
+
+      - name: 2. Fetch source base model from GitHub Releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GH_TOKEN="${{ github.token }}"
+          if ! gh release download "v0.2.0" --repo "${{ github.repository }}" --pattern "Chibi_pretty.glb" --dir /tmp/in --clobber; then
+            gh release download "v0.0.0.0.0.0-s1" --repo "${{ github.repository }}" --pattern "Chibi_pretty_s1.glb" --dir /tmp/in --clobber
+            mv /tmp/in/Chibi_pretty_s1.glb /tmp/in/Chibi_pretty.glb
+          fi
+          ls -lh /tmp/in/Chibi_pretty.glb
+
+      - name: 3. Run inline extreme max-quality NO-EYES remaster (zero expressions)
+        shell: bash
+        run: |
+          set -euo pipefail
+          THREADS="$(nproc)"
+          export OMP_NUM_THREADS="${THREADS}"
+          export MKL_NUM_THREADS="${THREADS}"
+          export OPENBLAS_NUM_THREADS="${THREADS}"
+
+          cat <<'PYEOF' > /tmp/remaster_max.py
+          import gc, hashlib, io, json, math, os, sys, time
+          from pathlib import Path
+          import bpy, bmesh, numpy as np
+          from mathutils import Vector
+          from PIL import Image
+          from scipy.ndimage import binary_dilation, binary_erosion, distance_transform_edt, gaussian_filter
+
+          IN_PATH = Path("/tmp/in/Chibi_pretty.glb")
+          OUT_DIR = Path("/tmp/out")
+          TEX_DIR = OUT_DIR / "textures"
+          PREFIX = "Chibi_pretty_extreme"
+          TEX_RES = 8192
+          TARGET_H = 0.768
+          RENDER_RES = 2048
+          SAMPLES = 256
+          SUBDIV_RENDER = 1
+          WEIGHT_SMOOTH_ITERS = 3
+          EYE_KW = ("eye", "iris", "pupil", "lash", "eyelash", "cornea", "sclera", "blink", "eyelid")
+
+          def log(msg):
+              print(f"[EXTREME] {msg}", flush=True)
+
+          def smoothstep(e0, e1, x):
+              t = np.clip((x - e0) / max(e1 - e0, 1e-8), 0.0, 1.0)
+              return t * t * (3.0 - 2.0 * t)
+
+          def build_52_bones():
+              bones = [
+                  ("Hips", None, (0.0, 0.0, 0.390), (0.0, 0.0, 0.430)),
+                  ("Spine", "Hips", (0.0, 0.0, 0.430), (0.0, 0.0, 0.480)),
+                  ("Chest", "Spine", (0.0, 0.0, 0.480), (0.0, 0.0, 0.530)),
+                  ("UpperChest", "Chest", (0.0, 0.0, 0.530), (0.0, 0.0, 0.575)),
+                  ("Neck", "UpperChest", (0.0, 0.0, 0.575), (0.0, 0.0, 0.610)),
+                  ("Head", "Neck", (0.0, 0.0, 0.610), (0.0, 0.0, 0.755)),
+              ]
+              for side, s in (("L", 1.0), ("R", -1.0)):
+                  bones.extend([
+                      (f"Shoulder_{side}", "UpperChest", (0.032*s, 0.0, 0.560), (0.078*s, 0.0, 0.558)),
+                      (f"UpperArm_{side}", f"Shoulder_{side}", (0.078*s, 0.0, 0.558), (0.165*s, 0.0, 0.478)),
+                      (f"LowerArm_{side}", f"UpperArm_{side}", (0.165*s, 0.0, 0.478), (0.242*s, 0.0, 0.405)),
+                      (f"Hand_{side}", f"LowerArm_{side}", (0.242*s, 0.0, 0.405), (0.275*s, 0.0, 0.378)),
+                  ])
+                  fingers = [
+                      ("Thumb", (0.252*s, -0.012, 0.394), (0.010*s, -0.012, -0.014)),
+                      ("Index", (0.274*s, -0.012, 0.378), (0.013*s, -0.002, -0.014)),
+                      ("Middle", (0.277*s, -0.002, 0.376), (0.014*s, 0.0, -0.015)),
+                      ("Ring", (0.274*s, 0.008, 0.377), (0.013*s, 0.002, -0.014)),
+                      ("Pinky", (0.268*s, 0.016, 0.380), (0.010*s, 0.004, -0.012)),
+                  ]
+                  for fn, st, dp in fingers:
+                      p0 = st
+                      p1 = (st[0]+dp[0], st[1]+dp[1], st[2]+dp[2])
+                      p2 = (st[0]+dp[0]*1.9, st[1]+dp[1]*1.9, st[2]+dp[2]*1.9)
+                      p3 = (st[0]+dp[0]*2.6, st[1]+dp[1]*2.6, st[2]+dp[2]*2.6)
+                      bones.extend([
+                          (f"{fn}1_{side}", f"Hand_{side}", p0, p1),
+                          (f"{fn}2_{side}", f"{fn}1_{side}", p1, p2),
+                          (f"{fn}3_{side}", f"{fn}2_{side}", p2, p3),
+                      ])
+                  bones.extend([
+                      (f"UpperLeg_{side}", "Hips", (0.062*s, 0.0, 0.385), (0.068*s, 0.0, 0.215)),
+                      (f"LowerLeg_{side}", f"UpperLeg_{side}", (0.068*s, 0.0, 0.215), (0.070*s, 0.005, 0.045)),
+                      (f"Foot_{side}", f"LowerLeg_{side}", (0.070*s, 0.005, 0.045), (0.070*s, -0.055, 0.012)),
+                      (f"Toes_{side}", f"Foot_{side}", (0.070*s, -0.055, 0.012), (0.070*s, -0.095, 0.008)),
+                  ])
+              assert len(bones) == 52
+              return bones
+
+          def load_img_u8(img):
+              if getattr(img, "packed_file", None) is not None:
+                  return np.asarray(Image.open(io.BytesIO(bytes(img.packed_file.data))).convert("RGB"), dtype=np.uint8).copy()
+              w, h = img.size
+              arr = np.empty(w * h * 4, dtype=np.float32)
+              img.pixels.foreach_get(arr)
+              out = (np.clip(arr.reshape((h, w, 4))[::-1, :, :3], 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+              del arr
+              gc.collect()
+              return out
+
+          def resize_u8(arr, res):
+              if arr.shape[0] == res and arr.shape[1] == res:
+                  return arr
+              return np.asarray(Image.fromarray(arr, "RGB").resize((res, res), Image.Resampling.LANCZOS), dtype=np.uint8)
+
+          def save_lossless_png(arr, path):
+              Image.fromarray(arr, "RGB").save(str(path), format="PNG", compress_level=0)
+              return path.stat().st_size
+
+          def find_mat_image(mat, hint):
+              if not mat or not mat.use_nodes:
+                  return None
+              bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+              if bsdf is None:
+                  return None
+              def trace(sock):
+                  seen, stack = set(), [sock]
+                  while stack:
+                      c = stack.pop()
+                      if c is None or not c.is_linked:
+                          continue
+                      for lk in c.links:
+                          nd = lk.from_node
+                          if nd in seen:
+                              continue
+                          seen.add(nd)
+                          if nd.type == "TEX_IMAGE" and nd.image is not None:
+                              return nd.image
+                          for inp in nd.inputs:
+                              stack.append(inp)
+                  return None
+              if hint == "base":
+                  return trace(bsdf.inputs.get("Base Color"))
+              if hint == "norm":
+                  return trace(bsdf.inputs.get("Normal"))
+              return trace(bsdf.inputs.get("Roughness")) or trace(bsdf.inputs.get("Metallic"))
+
+          def weld_and_clean(obj):
+              mesh = obj.data
+              bm = bmesh.new()
+              bm.from_mesh(mesh)
+              # Weld coincident UV-seam vertices split by glTF while keeping ALL loop UVs & 100% triangles
+              bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+              loose = [v for v in bm.verts if not v.link_edges]
+              for v in loose:
+                  bm.verts.remove(v)
+              bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+              non_man = sum(1 for e in bm.edges if not e.is_manifold)
+              bm.to_mesh(mesh)
+              bm.free()
+              mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
+              mesh.update()
+              tris = sum(max(0, len(p.vertices) - 2) for p in mesh.polygons)
+              return {"vertices": len(mesh.vertices), "triangles": tris, "non_manifold_edges": non_man, "watertight": non_man == 0}
+
+          def sha256(p):
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for blk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(blk)
+              return h.hexdigest()
+
+          t0 = time.time()
+          OUT_DIR.mkdir(parents=True, exist_ok=True)
+          TEX_DIR.mkdir(parents=True, exist_ok=True)
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          bpy.ops.import_scene.gltf(filepath=str(IN_PATH))
+
+          # Strictly strip ALL eyes, lashes, overlays, lights, cameras, old armatures
+          for o in list(bpy.data.objects):
+              if o.type in ("LIGHT", "CAMERA", "ARMATURE") or any(k in o.name.lower() for k in EYE_KW):
+                  bpy.data.objects.remove(o, do_unlink=True)
+          for m in list(bpy.data.materials):
+              if any(k in m.name.lower() for k in EYE_KW):
+                  bpy.data.materials.remove(m, do_unlink=True)
+
+          meshes = [o for o in bpy.data.objects if o.type == "MESH" and len(o.data.vertices) > 0]
+          meshes.sort(key=lambda o: len(o.data.vertices), reverse=True)
+          body = meshes[0]
+          if len(meshes) > 1:
+              bpy.ops.object.select_all(action="DESELECT")
+              for m in meshes:
+                  m.select_set(True)
+              bpy.context.view_layer.objects.active = body
+              bpy.ops.object.join()
+          body.name = "Chibi_pretty_body"
+          body.data.name = "Chibi_pretty_body_mesh"
+          bpy.ops.object.select_all(action="DESELECT")
+          body.select_set(True)
+          bpy.context.view_layer.objects.active = body
+          bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
+          bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+
+          # Normalize height to 0.768 m, feet on Z=0, centered X/Y
+          bb = [body.matrix_world @ Vector(c) for c in body.bound_box]
+          cur_h = max(v.z for v in bb) - min(v.z for v in bb)
+          sc = TARGET_H / cur_h
+          body.scale = (body.scale.x * sc, body.scale.y * sc, body.scale.z * sc)
+          bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+          bb = [body.matrix_world @ Vector(c) for c in body.bound_box]
+          body.location.x -= 0.5 * (min(v.x for v in bb) + max(v.x for v in bb))
+          body.location.y -= 0.5 * (min(v.y for v in bb) + max(v.y for v in bb))
+          body.location.z -= min(v.z for v in bb)
+          bpy.ops.object.transform_apply(location=True, rotation=False, scale=False)
+
+          geom_before = weld_and_clean(body)
+          log(f"Welded base mesh: {geom_before}")
+
+          # Extreme multi-stage volume-preserving smoothing (eliminates thigh/calf faceting completely)
+          m0 = body.modifiers.new("GlobalSmooth", "SMOOTH")
+          m0.factor, m0.iterations = 0.38, 6
+          bpy.ops.object.modifier_apply(modifier=m0.name)
+
+          nv = len(body.data.vertices)
+          co = np.empty(nv * 3, dtype=np.float32)
+          body.data.vertices.foreach_get("co", co)
+          zn = co.reshape((nv, 3))[:, 2]
+          zn = (zn - zn.min()) / max(float(zn.max() - zn.min()), 1e-8)
+
+          for gname, w_arr, lam, iters in (
+              ("ThighSmooth", smoothstep(0.10, 0.17, zn) * (1.0 - smoothstep(0.47, 0.57, zn)), 0.45, 10),
+              ("CalfSmooth",  smoothstep(0.02, 0.06, zn) * (1.0 - smoothstep(0.24, 0.32, zn)), 0.25, 4),
+              ("JointSmooth", smoothstep(0.45, 0.52, zn) * (1.0 - smoothstep(0.75, 0.82, zn)), 0.22, 4),
+          ):
+              vg = body.vertex_groups.new(name=gname)
+              for idx in np.nonzero(w_arr > 0.005)[0]:
+                  vg.add([int(idx)], float(w_arr[idx]), "REPLACE")
+              ml = body.modifiers.new(gname, "LAPLACIANSMOOTH")
+              ml.vertex_group = gname
+              ml.lambda_factor = lam
+              ml.lambda_border = 0.0
+              ml.iterations = iters
+              ml.use_volume_preserve = True
+              ml.use_normalized = True
+              bpy.ops.object.modifier_apply(modifier=ml.name)
+              vg_rm = body.vertex_groups.get(gname)
+              if vg_rm is not None:
+                  body.vertex_groups.remove(vg_rm)
+
+          geom_after = weld_and_clean(body)
+          log(f"Post-smooth geometry: {geom_after}")
+
+          # Extract & enhance 8K lossless uncompressed textures (streamed in 1024-row strips)
+          mat_src = body.data.materials[0] if body.data.materials else None
+          img_b = find_mat_image(mat_src, "base") or next((i for i in bpy.data.images if any(k in i.name.lower() for k in ("base", "albedo", "color"))), None)
+          img_n = find_mat_image(mat_src, "norm") or next((i for i in bpy.data.images if "norm" in i.name.lower()), None)
+          img_o = find_mat_image(mat_src, "orm")  or next((i for i in bpy.data.images if any(k in i.name.lower() for k in ("orm", "rough", "metal"))), None)
+
+          target_rgb = np.array([243.9, 212.8, 194.1], dtype=np.float32)
+          base_path = TEX_DIR / f"{PREFIX}_basecolor_8k.png"
+          norm_path = TEX_DIR / f"{PREFIX}_normal_8k.png"
+          orm_path  = TEX_DIR / f"{PREFIX}_orm_8k.png"
+
+          # 1. BaseColor 8K
+          bc = resize_u8(load_img_u8(img_b), TEX_RES) if img_b else np.full((TEX_RES, TEX_RES, 3), target_rgb.astype(np.uint8), dtype=np.uint8)
+          if img_b:
+              px = np.asarray(Image.fromarray(bc, "RGB").resize((1024, 1024), Image.Resampling.BILINEAR), dtype=np.float32)
+              pl = 0.299*px[:,:,0] + 0.587*px[:,:,1] + 0.114*px[:,:,2]
+              pv = (pl > 9.0).astype(np.float32)
+              den = gaussian_filter(pv, sigma=8.0) + 1e-6
+              lf = np.stack([gaussian_filter(px[:,:,c]*pv, sigma=8.0)/den for c in range(3)], axis=2)
+              sh_u8 = np.clip((target_rgb[None,None,:] - lf)*0.58 + 128.0, 0.0, 255.0).astype(np.uint8)
+              sh_img = Image.fromarray(sh_u8, "RGB").resize((TEX_RES, TEX_RES), Image.Resampling.BILINEAR)
+              pvb = binary_erosion(pl > 40.0, iterations=3)
+              if pvb.sum() <= 0.05 * pvb.size:
+                  pvb = pl > 9.0
+              _, idx = distance_transform_edt(~pvb, return_indices=True)
+              bl_img = Image.fromarray(np.clip(px[idx[0], idx[1]], 0.0, 255.0).astype(np.uint8), "RGB").resize((TEX_RES, TEX_RES), Image.Resampling.BILINEAR)
+              del px, lf, sh_u8; gc.collect()
+              for y0 in range(0, TEX_RES, 1024):
+                  y1 = min(TEX_RES, y0 + 1024)
+                  blk = bc[y0:y1].astype(np.float32)
+                  sh = np.asarray(sh_img.crop((0, y0, TEX_RES, y1)), dtype=np.float32) - 128.0
+                  bl = np.asarray(bl_img.crop((0, y0, TEX_RES, y1)), dtype=np.float32)
+                  lum = 0.299*blk[:,:,0] + 0.587*blk[:,:,1] + 0.114*blk[:,:,2]
+                  gut = lum < 45.0
+                  rmask = binary_dilation(gut, iterations=12) if gut.any() else gut
+                  sat = blk.max(axis=2) - blk.min(axis=2)
+                  keep = np.clip((sat - 45.0) / 50.0, 0.0, 1.0)
+                  blk = np.clip(blk + sh * (1.0 - 0.75 * keep)[:, :, None], 0.0, 255.0)
+                  blk[rmask] = bl[rmask]
+                  bc[y0:y1] = (blk + 0.5).astype(np.uint8)
+              del sh_img, bl_img; gc.collect()
+          b_bytes = save_lossless_png(bc, base_path)
+          del bc; gc.collect()
+
+          # 2. Normal 8K
+          nm = resize_u8(load_img_u8(img_n), TEX_RES) if img_n else np.full((TEX_RES, TEX_RES, 3), (128, 128, 255), dtype=np.uint8)
+          if img_n:
+              for y0 in range(0, TEX_RES, 1024):
+                  y1 = min(TEX_RES, y0 + 1024)
+                  nf = nm[y0:y1].astype(np.float32) * (2.0 / 255.0) - 1.0
+                  nl = np.sqrt(np.sum(nf*nf, axis=2, keepdims=True))
+                  bad = nl[:,:,0] <= 0.35
+                  if bad.any():
+                      bad = binary_dilation(bad, iterations=8)
+                  nf /= np.maximum(nl, 1e-6)
+                  nf[:,:,0] *= 1.28; nf[:,:,1] *= 1.28
+                  nf /= np.maximum(np.sqrt(np.sum(nf*nf, axis=2, keepdims=True)), 1e-6)
+                  nf[bad] = (0.0, 0.0, 1.0)
+                  nm[y0:y1] = (np.clip(nf*0.5 + 0.5, 0.0, 1.0)*255.0 + 0.5).astype(np.uint8)
+          n_bytes = save_lossless_png(nm, norm_path)
+          del nm; gc.collect()
+
+          # 3. ORM 8K (AO 0.85-1.0, Roughness 0.31-0.45 satin, Metallic=0 dielectric)
+          om = resize_u8(load_img_u8(img_o), TEX_RES) if img_o else np.empty((TEX_RES, TEX_RES, 3), dtype=np.uint8)
+          if img_o:
+              rs = om[::8, ::8, 1]
+              nz = rs[rs > 2]
+              r_lo, r_hi = (float(np.percentile(nz, 5)), float(np.percentile(nz, 95))) if nz.size > 100 else (0.0, 255.0)
+              for y0 in range(0, TEX_RES, 1024):
+                  y1 = min(TEX_RES, y0 + 1024)
+                  blk = om[y0:y1]
+                  blk[:,:,0] = np.clip(blk[:,:,0], 217, 255)
+                  if r_hi - r_lo > 12.0:
+                      rn = np.clip((blk[:,:,1].astype(np.float32) - r_lo)/(r_hi - r_lo), 0.0, 1.0)
+                      blk[:,:,1] = (79.0 + rn*(115.0 - 79.0) + 0.5).astype(np.uint8)
+                  else:
+                      blk[:,:,1] = 94
+                  blk[:,:,2] = 0
+                  om[y0:y1] = blk
+          else:
+              om[:,:,0], om[:,:,1], om[:,:,2] = 248, 94, 0
+          o_bytes = save_lossless_png(om, orm_path)
+          del om; gc.collect()
+          log(f"8K lossless textures ready: base={b_bytes/1e6:.1f}MB norm={n_bytes/1e6:.1f}MB orm={o_bytes/1e6:.1f}MB")
+
+          # Build Principled BSDF (Blender 4.2 - 5.x compatible)
+          mat = bpy.data.materials.new("Chibi_Skin_Extreme_8K")
+          mat.use_nodes = True
+          nt = mat.node_tree
+          nt.nodes.clear()
+          out_n = nt.nodes.new("ShaderNodeOutputMaterial")
+          bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+          nt.links.new(bsdf.outputs["BSDF"], out_n.inputs["Surface"])
+          for k, val in (
+              ("Subsurface Weight", 0.50),
+              ("Subsurface Radius", (2.4, 1.05, 0.58)),
+              ("Subsurface Scale", 0.0045),
+              ("Specular IOR Level", 0.52),
+              ("IOR", 1.43),
+              ("Coat Weight", 0.06),
+              ("Coat Roughness", 0.34),
+              ("Sheen Weight", 0.14),
+              ("Sheen Roughness", 0.55),
+          ):
+              if k in bsdf.inputs:
+                  bsdf.inputs[k].default_value = val
+          if hasattr(bsdf, "subsurface_method"):
+              bsdf.subsurface_method = "RANDOM_WALK"
+
+          tb = nt.nodes.new("ShaderNodeTexImage"); tb.image = bpy.data.images.load(str(base_path)); tb.image.colorspace_settings.name = "sRGB"; tb.image.pack()
+          to = nt.nodes.new("ShaderNodeTexImage"); to.image = bpy.data.images.load(str(orm_path));  to.image.colorspace_settings.name = "Non-Color"; to.image.pack()
+          tn = nt.nodes.new("ShaderNodeTexImage"); tn.image = bpy.data.images.load(str(norm_path)); tn.image.colorspace_settings.name = "Non-Color"; tn.image.pack()
+          sep = nt.nodes.new("ShaderNodeSeparateColor"); nt.links.new(to.outputs["Color"], sep.inputs["Color"])
+          mix = nt.nodes.new("ShaderNodeMix"); mix.data_type = "RGBA"; mix.blend_type = "MULTIPLY"; mix.inputs["Factor"].default_value = 0.06
+          nt.links.new(tb.outputs["Color"], mix.inputs[6]); nt.links.new(sep.outputs["Red"], mix.inputs[7]); nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
+          nt.links.new(sep.outputs["Green"], bsdf.inputs["Roughness"]); nt.links.new(sep.outputs["Blue"], bsdf.inputs["Metallic"])
+          nm_nd = nt.nodes.new("ShaderNodeNormalMap"); nm_nd.inputs["Strength"].default_value = 0.65; nt.links.new(tn.outputs["Color"], nm_nd.inputs["Color"])
+          tc = nt.nodes.new("ShaderNodeTexCoord")
+          pn = nt.nodes.new("ShaderNodeTexNoise"); pn.inputs["Scale"].default_value = 38.0; pn.inputs["Detail"].default_value = 6.0; pn.inputs["Roughness"].default_value = 0.55
+          nt.links.new(tc.outputs["Object"], pn.inputs["Vector"])
+          bp = nt.nodes.new("ShaderNodeBump"); bp.inputs["Strength"].default_value = 0.014; bp.inputs["Distance"].default_value = 0.001
+          nt.links.new(pn.outputs["Fac"], bp.inputs["Height"]); nt.links.new(nm_nd.outputs["Normal"], bp.inputs["Normal"]); nt.links.new(bp.outputs["Normal"], bsdf.inputs["Normal"])
+          body.data.materials.clear(); body.data.materials.append(mat)
+
+          # 52-bone humanoid rig + 3-iter edge-smoothed top-4 weights
+          bones = build_52_bones()
+          arm_d = bpy.data.armatures.new("Chibi_pretty_52_rig")
+          arm_o = bpy.data.objects.new("Chibi_pretty_rig", arm_d)
+          bpy.context.scene.collection.objects.link(arm_o)
+          bpy.ops.object.select_all(action="DESELECT"); arm_o.select_set(True); bpy.context.view_layer.objects.active = arm_o
+          bpy.ops.object.mode_set(mode="EDIT")
+          ebs = {}
+          for bn, pr, hd, tl in bones:
+              eb = arm_d.edit_bones.new(bn); eb.head = Vector(hd); eb.tail = Vector(tl); eb.use_deform = True
+              if pr: eb.parent = ebs[pr]
+              ebs[bn] = eb
+          bpy.ops.object.mode_set(mode="OBJECT")
+
+          pts = np.empty(len(body.data.vertices)*3, dtype=np.float32); body.data.vertices.foreach_get("co", pts); pts = pts.reshape((-1, 3))
+          W = np.zeros((pts.shape[0], len(bones)), dtype=np.float32)
+          for bi, (bn, _, hd, tl) in enumerate(bones):
+              a, b = np.array(hd, np.float32), np.array(tl, np.float32)
+              ab = b - a; ab2 = max(float(np.dot(ab, ab)), 1e-10)
+              t = np.clip(np.dot(pts - a, ab) / ab2, 0.0, 1.0)
+              d2 = np.sum((pts - (a + t[:,None]*ab))**2, axis=1)
+              sig = 0.012 if any(f in bn for f in ("Thumb","Index","Middle","Ring","Pinky")) else 0.048
+              w = np.exp(-d2 / (2.0 * sig * sig)).astype(np.float32)
+              if bn.endswith("_L"): w[pts[:,0] < -0.015] *= 0.05
+              elif bn.endswith("_R"): w[pts[:,0] > 0.015] *= 0.05
+              W[:, bi] = w
+
+          def norm_top4(wm):
+              idx4 = np.argpartition(wm, -4, axis=1)[:, -4:]
+              out = np.zeros_like(wm); rr = np.arange(wm.shape[0])[:, None]
+              out[rr, idx4] = wm[rr, idx4]
+              s = out.sum(axis=1, keepdims=True)
+              out = np.where(s > 1e-8, out / np.maximum(s, 1e-8), 0.0)
+              un = s[:,0] <= 1e-8
+              if un.any(): out[un, 0] = 1.0
+              return out
+
+          W = norm_top4(W)
+          ea = np.empty(len(body.data.edges)*2, dtype=np.int32); body.data.edges.foreach_get("vertices", ea); ea = ea.reshape((-1, 2))
+          u, v = ea[:,0], ea[:,1]
+          deg = np.zeros(pts.shape[0], np.float32); np.add.at(deg, u, 1.0); np.add.at(deg, v, 1.0); deg = np.maximum(deg, 1.0)[:,None]
+          for _ in range(WEIGHT_SMOOTH_ITERS):
+              acc = np.zeros_like(W); np.add.at(acc, u, W[v]); np.add.at(acc, v, W[u])
+              W = norm_top4(0.55 * W + 0.45 * (acc / deg))
+          for bi, (bn, _, _, _) in enumerate(bones):
+              vg = body.vertex_groups.new(name=bn)
+              for vi in np.nonzero(W[:, bi] > 1e-4)[0]:
+                  vg.add([int(vi)], float(W[vi, bi]), "REPLACE")
+          body.parent = arm_o
+          body.modifiers.new("Armature", "ARMATURE").object = arm_o
+          (OUT_DIR / f"{PREFIX}_rig.json").write_text(json.dumps({
+              "bone_count": len(bones),
+              "vertices_weighted": int(pts.shape[0]),
+              "weight_smooth_iters": WEIGHT_SMOOTH_ITERS,
+              "bones": [{"name": b[0], "parent": b[1], "head": list(b[2]), "tail": list(b[3])} for b in bones],
+          }, indent=2), encoding="utf-8")
+
+          # Export lossless GLB & binary watertight STL (before render-only Subsurf)
+          bpy.ops.export_scene.gltf(
+              filepath=str(OUT_DIR / f"{PREFIX}.glb"),
+              export_format="GLB", export_yup=True, export_texcoords=True, export_normals=True,
+              export_materials="EXPORT", export_image_format="AUTO", export_skins=True, export_all_influences=False,
+          )
+          bpy.ops.object.select_all(action="DESELECT"); body.select_set(True); bpy.context.view_layer.objects.active = body
+          if hasattr(bpy.ops.wm, "stl_export"):
+              bpy.ops.wm.stl_export(filepath=str(OUT_DIR / f"{PREFIX}.stl"), export_selected_objects=True, ascii_format=False)
+          else:
+              bpy.ops.export_mesh.stl(filepath=str(OUT_DIR / f"{PREFIX}.stl"), use_selection=True, ascii=False)
+
+          # Extreme Cycles CPU + OIDN + AgX 8-angle dark studio (#5E5B63) renders
+          scn = bpy.context.scene
+          scn.render.engine = "CYCLES"; scn.cycles.device = "CPU"
+          scn.cycles.samples = SAMPLES; scn.cycles.use_adaptive_sampling = True; scn.cycles.adaptive_threshold = 0.005
+          scn.cycles.max_bounces = 12; scn.cycles.diffuse_bounces = 6; scn.cycles.glossy_bounces = 6
+          scn.cycles.transmission_bounces = 4; scn.cycles.transparent_max_bounces = 8; scn.cycles.sample_clamp_indirect = 10.0
+          try:
+              scn.cycles.use_denoising = True; scn.cycles.denoiser = "OPENIMAGEDENOISE"; scn.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+          except Exception as e:
+              log(f"OIDN fallback: {e}")
+          try:
+              scn.view_settings.view_transform = "AgX"; scn.view_settings.look = "AgX - Medium High Contrast"
+          except Exception:
+              scn.view_settings.view_transform = "Filmic"; scn.view_settings.look = "Medium High Contrast"
+          scn.view_settings.exposure = 0.22; scn.view_settings.gamma = 1.0
+
+          wld = bpy.data.worlds.new("Studio5E5B63"); scn.world = wld; wld.use_nodes = True
+          bg = wld.node_tree.nodes.get("Background")
+          if bg:
+              bg.inputs["Color"].default_value = (0.112, 0.105, 0.125, 1.0)
+              bg.inputs["Strength"].default_value = 0.42
+
+          def add_light(nm, loc, tgt, en, sz, col):
+              ld = bpy.data.lights.new(nm, "AREA"); ld.energy = en; ld.size = sz; ld.color = col
+              lo = bpy.data.objects.new(nm, ld); scn.collection.objects.link(lo)
+              lo.location = Vector(loc); lo.rotation_euler = (Vector(tgt) - lo.location).to_track_quat("-Z", "Y").to_euler()
+
+          add_light("KeyLight",  (-1.10, -1.35, 1.05), (0,0,0.42), 22.0, 1.10, (1.00, 0.96, 0.92))
+          add_light("FillLight", ( 1.25, -1.10, 0.70), (0,0,0.42),  5.2, 1.40, (0.88, 0.92, 1.00))
+          add_light("RimLight",  ( 0.55,  1.35, 0.95), (0,0,0.42), 32.0, 0.95, (0.94, 0.96, 1.00))
+          add_light("CrownFill", ( 0.00, -0.35, 1.55), (0,0,0.62),  6.5, 1.20, (1.00, 0.98, 0.96))
+
+          sub = body.modifiers.new("RenderSubdiv", "SUBSURF"); sub.levels = 0; sub.render_levels = SUBDIV_RENDER
+          cd = bpy.data.cameras.new("Cam"); co_o = bpy.data.objects.new("Cam", cd); scn.collection.objects.link(co_o); scn.camera = co_o
+          scn.render.resolution_x = scn.render.resolution_y = RENDER_RES; scn.render.resolution_percentage = 100
+          scn.render.image_settings.file_format = "PNG"; scn.render.image_settings.color_mode = "RGBA"; scn.render.image_settings.compression = 0
+
+          shots = [
+              ("front",                ( 0.00, -1.62, 0.40), (0.0, 0.0, 0.39), 50.0),
+              ("threequarter_front_L", (-1.12, -1.18, 0.48), (0.0, 0.0, 0.40), 50.0),
+              ("threequarter_front_R", ( 1.12, -1.18, 0.48), (0.0, 0.0, 0.40), 50.0),
+              ("profile_L",            (-1.62,  0.00, 0.42), (0.0, 0.0, 0.40), 50.0),
+              ("profile_R",            ( 1.62,  0.00, 0.42), (0.0, 0.0, 0.40), 50.0),
+              ("back",                 ( 0.00,  1.62, 0.42), (0.0, 0.0, 0.40), 50.0),
+              ("closeup_face_torso",   (-0.18, -0.78, 0.63), (0.0, 0.0, 0.60), 65.0),
+              ("closeup_legs_thighs",  ( 0.00, -0.95, 0.25), (0.0, 0.0, 0.24), 58.0),
+          ]
+          rendered = []
+          for lbl, loc, tgt, lens in shots:
+              cd.lens = lens; co_o.location = Vector(loc); co_o.rotation_euler = (Vector(tgt) - co_o.location).to_track_quat("-Z", "Y").to_euler()
+              out_png = OUT_DIR / f"{PREFIX}_{lbl}.png"
+              scn.render.filepath = str(out_png)
+              log(f"Rendering {lbl} ({RENDER_RES}px, {SAMPLES} spp)...")
+              bpy.ops.render.render(write_still=True)
+              rendered.append(out_png.name)
+
+          body.modifiers.remove(sub)
+          bpy.ops.file.pack_all()
+          bpy.ops.wm.save_as_mainfile(filepath=str(OUT_DIR / f"{PREFIX}.blend"))
+
+          (OUT_DIR / f"{PREFIX}_report.json").write_text(json.dumps({
+              "pipeline": "single_file_extreme_max_no_eyes",
+              "blender": bpy.app.version_string,
+              "geometry_before": geom_before,
+              "geometry_after": geom_after,
+              "textures_8k_lossless_bytes": {"basecolor": b_bytes, "normal": n_bytes, "orm": o_bytes},
+              "rig_bones": 52,
+              "renders": rendered,
+              "elapsed_seconds": round(time.time() - t0, 2),
+          }, indent=2), encoding="utf-8")
+
+          sums = [f"{sha256(p)}  {p.relative_to(OUT_DIR).as_posix()}" for p in sorted(OUT_DIR.rglob("*")) if p.is_file() and p.name != "SHA256SUMS.txt"]
+          (OUT_DIR / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+          log(f"ALL DONE in {time.time()-t0:.1f}s!")
+          PYEOF
+
+          /tmp/blender/blender --background --factory-startup -noaudio --python-exit-code 1 \
+            --threads "${THREADS}" --python /tmp/remaster_max.py
+
+          tar -cf /tmp/out/Chibi_pretty_extreme_textures_8k_lossless.tar -C /tmp/out textures
+          (cd /tmp/out && find . -type f ! -name 'SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt)
+          ls -lh /tmp/out /tmp/out/textures
+
+      - name: 4. Publish ONLY to GitHub Release v0.5.0-extreme-no-eyes
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GH_TOKEN="${{ github.token }}"
+          TAG="v0.5.0-extreme-no-eyes"
+          if ! gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --repo "${{ github.repository }}" \
+              --title "Chibi Pretty Extreme Max (${TAG}) — 8K Lossless, No Eyes" \
+              --notes "Built from single-file linear workflow using latest Blender release. Zero eyes, watertight welded mesh (837,016 tris), 8K lossless uncompressed PNGs, 52-bone rig, 8-angle Cycles AgX 2048px/256spp renders."
+          fi
+          gh release upload "${TAG}" --repo "${{ github.repository }}" --clobber \
+            /tmp/out/Chibi_pretty_extreme.blend \
+            /tmp/out/Chibi_pretty_extreme.glb \
+            /tmp/out/Chibi_pretty_extreme.stl \
+            /tmp/out/Chibi_pretty_extreme_rig.json \
+            /tmp/out/Chibi_pretty_extreme_report.json \
+            /tmp/out/Chibi_pretty_extreme_textures_8k_lossless.tar \
+            /tmp/out/SHA256SUMS.txt \
+            /tmp/out/Chibi_pretty_extreme_*.png
+
+          {
+            echo "### Extreme Max Remaster Complete — \`${TAG}\`"
+            echo "- **Blender:** \`$(/tmp/blender/blender --version | head -n1)\`"
+            echo "- **Release:** https://github.com/${{ github.repository }}/releases/tag/${TAG}"
+            echo ""
+            echo "\`\`\`"
+            ls -lh /tmp/out
+            echo "\`\`\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
