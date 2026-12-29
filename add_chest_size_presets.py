@@ -2,17 +2,24 @@
 """
 add_chest_size_presets.py
 =========================
-Studio-master figurine polish & mirror-exact Size_0..Size_7 Shape Key generator
-for Blender 4.2 - 5.3+ (ready as a clean base for Step 2):
-  1. Full-body UV-safe bilateral L/R symmetrization (native mathutils.kdtree.KDTree)
-     with before/after symmetry verification.
-  2. Smooth, balanced, mirror-verified Shape Keys (Size_0 .. Size_7) with
-     anisotropic continuous Gaussian blending across X=0 (zero seam/pinch) AND
-     explicit mirror-averaging of Shape Key deltas for exact L/R symmetry on every preset.
-  3. Rich studio figurine shading (AgX-calibrated tone/contrast, balanced porcelain SSS,
-     soft coat, clean color spaces, calibrated normal strength, zero blown highlights).
-  4. Full-headroom 3/4 studio renders (64 spp @ 1024px), 4x2 contact sheet
-     (Size_0_to_7_sheet.png), and 4-angle turnaround sheet (Size_3_turnaround_4angles.png).
+Final studio-master figurine polish & strictly ordered, mirror-exact
+Size_0 (Flat) .. Size_8 Shape Key generator for Blender 4.2 - 5.3+:
+  - Full-body UV-safe bilateral L/R symmetrization (native mathutils.kdtree.KDTree)
+    with before/after symmetry verification.
+  - 9 strictly ordered Shape Keys (Basis, Size_0..Size_8) + custom metadata properties:
+      Size_0: Completely flat stylized upper torso (smooth ribcage-plane projection)
+      Size_1: -0.34
+      Size_2: -0.22
+      Size_3: -0.11
+      Size_4:  0.00 (Original symmetric Basis)
+      Size_5: +0.10
+      Size_6: +0.20
+      Size_7: +0.30
+      Size_8: +0.40
+  - Every preset is mirror-locked (mirror_max_diff == 0.0 on exact mirror pairs).
+  - Clean packed .blend (zstd) + .glb with ordered Morph Targets + .morphs.json.
+  - High-quality Cycles renders (128 spp @ 1024px), 3x3 landscape & portrait sheets
+    (Size_0_to_8_sheet.png, Size_0_to_8_portrait_sheet.png), and 4-angle turnaround.
 """
 
 from __future__ import annotations
@@ -28,16 +35,17 @@ import numpy as np
 from mathutils import Vector
 from mathutils.kdtree import KDTree
 
-PRESET_SCALES = {
-    "Size_0": -0.34,
-    "Size_1": -0.22,
-    "Size_2": -0.11,
-    "Size_3": 0.00,
-    "Size_4": 0.10,
-    "Size_5": 0.20,
-    "Size_6": 0.30,
-    "Size_7": 0.40,
-}
+PRESET_DEFS: List[Tuple[str, str, float]] = [
+    ("Size_0", "Flat", -1.00),
+    ("Size_1", "-0.34", -0.34),
+    ("Size_2", "-0.22", -0.22),
+    ("Size_3", "-0.11", -0.11),
+    ("Size_4", "0.00 Basis", 0.00),
+    ("Size_5", "+0.10", 0.10),
+    ("Size_6", "+0.20", 0.20),
+    ("Size_7", "+0.30", 0.30),
+    ("Size_8", "+0.40", 0.40),
+]
 
 
 def smoothstep01(t: np.ndarray) -> np.ndarray:
@@ -47,7 +55,7 @@ def smoothstep01(t: np.ndarray) -> np.ndarray:
 
 def parse_args() -> argparse.Namespace:
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    p = argparse.ArgumentParser(description="Mirror-exact figurine polish and Size_0..Size_7 Shape Keys")
+    p = argparse.ArgumentParser(description="Final mirror-exact Size_0 (Flat)..Size_8 Shape Keys")
     p.add_argument("--input", default="", help="Optional .glb/.gltf input (omit if opening .blend directly)")
     p.add_argument("--out", default="model_size_presets.blend", help="Output .blend path")
     p.add_argument("--out-glb", default="model_size_presets.glb", help="Output .glb path with morph targets")
@@ -58,8 +66,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--radius", type=float, default=0.0, help="Override Gaussian influence radius (0 = auto from height)")
     p.add_argument("--no-symmetrize", action="store_true", help="Skip full-body L/R symmetrization pass")
     p.add_argument("--preview-dir", default="", help="Optional directory to render preview PNGs and sheets")
-    p.add_argument("--samples", type=int, default=64, help="Cycles samples for preview renders")
-    p.add_argument("--render-res", type=int, default=1024, help="Square resolution for preview renders")
+    p.add_argument("--samples", type=int, default=128, help="Cycles samples for final preview renders")
+    p.add_argument("--render-res", type=int, default=1024, help="Square resolution for final preview renders")
     return p.parse_args(argv)
 
 
@@ -259,7 +267,46 @@ def detect_anchors(co: np.ndarray, args: argparse.Namespace) -> Tuple[np.ndarray
     return left_anchor, right_anchor, radius, height
 
 
-def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace, mirror_idx: np.ndarray | None) -> dict:
+def compute_flat_ribcage_disp(basis_co: np.ndarray, left_a: np.ndarray, right_a: np.ndarray, radius: float, height: float) -> np.ndarray:
+    mid_x = np.abs(basis_co[:, 0]) < 0.025 * height
+    front_side = basis_co[:, 1] < 0.0
+    upper_ref = mid_x & front_side & (basis_co[:, 2] > left_a[2] + 0.055 * height) & (basis_co[:, 2] < left_a[2] + 0.095 * height)
+    lower_ref = mid_x & front_side & (basis_co[:, 2] > left_a[2] - 0.115 * height) & (basis_co[:, 2] < left_a[2] - 0.068 * height)
+
+    if np.count_nonzero(upper_ref) >= 10 and np.count_nonzero(lower_ref) >= 10:
+        z_hi = float(np.median(basis_co[upper_ref, 2]))
+        y_hi = float(np.percentile(basis_co[upper_ref, 1], 30.0))
+        z_lo = float(np.median(basis_co[lower_ref, 2]))
+        y_lo = float(np.percentile(basis_co[lower_ref, 1], 30.0))
+        slope = (y_hi - y_lo) / max(z_hi - z_lo, 1e-6)
+        intercept = y_lo - slope * z_lo
+    else:
+        slope = 0.0
+        intercept = float(left_a[1] + 0.025 * height)
+
+    k_curve = 0.008 / max(height, 1e-4)
+    y_target = slope * basis_co[:, 2] + intercept + k_curve * (basis_co[:, 0] ** 2)
+
+    sx = 1.05 * radius
+    sy = 1.35 * radius
+    sz = 1.15 * radius
+    dl2 = ((basis_co[:, 0] - left_a[0]) / sx) ** 2 + ((basis_co[:, 1] - left_a[1]) / sy) ** 2 + ((basis_co[:, 2] - left_a[2]) / sz) ** 2
+    dr2 = ((basis_co[:, 0] - right_a[0]) / sx) ** 2 + ((basis_co[:, 1] - right_a[1]) / sy) ** 2 + ((basis_co[:, 2] - right_a[2]) / sz) ** 2
+    w_flat = np.minimum(1.0, np.exp(-0.5 * dl2) + np.exp(-0.5 * dr2)).astype(np.float32)
+
+    front_mask = smoothstep01((-basis_co[:, 1] - (left_a[1] + 0.068 * height)) / (0.048 * height))
+    z_low = smoothstep01((basis_co[:, 2] - (left_a[2] - 0.092 * height)) / (0.048 * height))
+    z_high = smoothstep01(((left_a[2] + 0.098 * height) - basis_co[:, 2]) / (0.046 * height))
+    arm_cut = smoothstep01((0.165 * height - np.abs(basis_co[:, 0])) / (0.046 * height))
+    mask = (w_flat * front_mask * z_low * z_high * arm_cut).astype(np.float32)
+
+    dy = np.maximum(0.0, y_target - basis_co[:, 1]) * mask
+    disp = np.zeros_like(basis_co, dtype=np.float32)
+    disp[:, 1] = dy
+    return disp
+
+
+def add_ordered_mirror_shape_keys(obj: bpy.types.Object, args: argparse.Namespace, mirror_idx: np.ndarray | None) -> dict:
     mesh = obj.data
     nv = len(mesh.vertices)
     basis_co = np.empty(nv * 3, dtype=np.float32)
@@ -272,16 +319,8 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace, mi
     sx = 0.88 * radius
     sy = 1.00 * radius
     sz = 1.02 * radius
-    dl2 = (
-        ((basis_co[:, 0] - left_a[0]) / sx) ** 2
-        + ((basis_co[:, 1] - left_a[1]) / sy) ** 2
-        + ((basis_co[:, 2] - left_a[2]) / sz) ** 2
-    )
-    dr2 = (
-        ((basis_co[:, 0] - right_a[0]) / sx) ** 2
-        + ((basis_co[:, 1] - right_a[1]) / sy) ** 2
-        + ((basis_co[:, 2] - right_a[2]) / sz) ** 2
-    )
+    dl2 = ((basis_co[:, 0] - left_a[0]) / sx) ** 2 + ((basis_co[:, 1] - left_a[1]) / sy) ** 2 + ((basis_co[:, 2] - left_a[2]) / sz) ** 2
+    dr2 = ((basis_co[:, 0] - right_a[0]) / sx) ** 2 + ((basis_co[:, 1] - right_a[1]) / sy) ** 2 + ((basis_co[:, 2] - right_a[2]) / sz) ** 2
     wl = np.exp(-0.5 * dl2).astype(np.float32)
     wr = np.exp(-0.5 * dr2).astype(np.float32)
 
@@ -292,16 +331,13 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace, mi
     region_mask = front_mask * z_low * z_high * arm_cut
 
     w_sum = (wl + wr + 1e-12).astype(np.float32)
-    blend_l = (wl / w_sum)[:, None]
-    blend_r = (wr / w_sum)[:, None]
-    vec = blend_l * (basis_co - left_a[None, :]) + blend_r * (basis_co - right_a[None, :])
-
-    w_env = np.minimum(1.0, wl + wr).astype(np.float32)
-    w = (w_env * region_mask).astype(np.float32)
+    vec = (wl / w_sum)[:, None] * (basis_co - left_a[None, :]) + (wr / w_sum)[:, None] * (basis_co - right_a[None, :])
+    w = (np.minimum(1.0, wl + wr) * region_mask).astype(np.float32)
     w[w < 1e-4] = 0.0
 
-    if mesh.shape_keys is None:
-        obj.shape_key_add(name="Basis", from_mix=False)
+    if mesh.shape_keys is not None:
+        obj.shape_key_clear()
+    obj.shape_key_add(name="Basis", from_mix=False)
 
     valid_pairs = None
     if mirror_idx is not None:
@@ -312,15 +348,20 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace, mi
         valid_pairs = (ids[ok], m[ok])
 
     created: Dict[str, dict] = {}
-    for name, scale_delta in PRESET_SCALES.items():
-        if name in mesh.shape_keys.key_blocks:
-            obj.shape_key_remove(mesh.shape_keys.key_blocks[name])
+    ordered_names: List[str] = []
+    flat_disp = compute_flat_ribcage_disp(basis_co, left_a, right_a, radius, height)
+
+    for name, label, scale_delta in PRESET_DEFS:
         sk = obj.shape_key_add(name=name, from_mix=False)
         sk.value = 0.0
+        ordered_names.append(name)
 
-        disp = vec * (scale_delta * w[:, None])
-        disp[:, 1] += (-scale_delta * 0.016 * height) * w
-        disp[:, 2] += (-max(0.0, scale_delta) * 0.008 * height) * w
+        if name == "Size_0":
+            disp = flat_disp.copy()
+        else:
+            disp = vec * (scale_delta * w[:, None])
+            disp[:, 1] += (-scale_delta * 0.016 * height) * w
+            disp[:, 2] += (-max(0.0, scale_delta) * 0.008 * height) * w
 
         max_mirror_diff = 0.0
         if valid_pairs is not None:
@@ -341,21 +382,28 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace, mi
 
         new_co = basis_co + disp
         sk.data.foreach_set("co", new_co.ravel())
-        affected = int(np.count_nonzero(w > 0.01))
+        disp_mag = np.linalg.norm(disp, axis=1)
+        affected = int(np.count_nonzero(disp_mag > 1e-4 * height))
         created[name] = {
+            "label": label,
             "scale_delta": scale_delta,
             "affected_vertices": affected,
             "mirror_max_diff": round(max_mirror_diff, 8),
         }
-        print(f"[PRESETS] {name}: delta={scale_delta:+.2f}, verts={affected}, mirror_max_diff={max_mirror_diff:.2e}")
+        print(f"[PRESETS] {name} ({label}): verts={affected}, mirror_max_diff={max_mirror_diff:.2e}")
 
+    obj["size_presets_order"] = ", ".join(ordered_names)
+    obj["size_presets_basis"] = "Size_4 (0.00 Basis)"
+    bpy.context.scene["chibi_pipeline_note"] = "Strict mirror-locked Shape Keys: Size_0 (Flat) .. Size_4 (Basis) .. Size_8 (+0.40)"
     mesh.update()
+
     return {
         "height_units": round(height, 5),
         "left_anchor": [round(float(x), 5) for x in left_a],
         "right_anchor": [round(float(x), 5) for x in right_a],
         "radius_units": round(float(radius), 5),
-        "blend_mode": "anisotropic_mirror_locked_gaussian",
+        "blend_mode": "anisotropic_mirror_locked_gaussian_with_flat_ribcage",
+        "preset_order": ordered_names,
         "presets": created,
     }
 
@@ -397,34 +445,76 @@ def setup_studio_world_and_lights(scene: bpy.types.Scene, target: Vector, height
         lo.rotation_euler = (target - lo.location).to_track_quat("-Z", "Y").to_euler()
 
 
-def stitch_sheet(paths: List[Path], out_path: Path, cols: int, rows: int, tile_size: int = 512) -> None:
+def stitch_sheet_labeled(
+    paths: List[Path],
+    labels: List[str],
+    out_path: Path,
+    cols: int,
+    rows: int,
+    tile_w: int,
+    tile_h: int,
+    title: str = "",
+    crop_portrait: bool = False,
+) -> None:
     try:
-        from PIL import Image
-        canvas = Image.new("RGB", (cols * tile_size, rows * tile_size), (32, 34, 40))
+        from PIL import Image, ImageDraw, ImageFont
+
+        pad = 16
+        header_h = 62 if title else 0
+        canvas = Image.new(
+            "RGB",
+            (cols * tile_w + (cols + 1) * pad, header_h + rows * tile_h + (rows + 1) * pad),
+            (30, 32, 38),
+        )
+        draw = ImageDraw.Draw(canvas)
+        try:
+            font_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 28)
+            font_lbl = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 20)
+        except Exception:
+            font_title = font_lbl = ImageFont.load_default()
+
+        if title:
+            draw.text((pad + 4, 16), title, fill=(242, 244, 248), font=font_title)
+
         for idx, p in enumerate(paths):
             r, c = divmod(idx, cols)
-            img = Image.open(p).convert("RGB").resize((tile_size, tile_size), Image.Resampling.LANCZOS)
-            canvas.paste(img, (c * tile_size, r * tile_size))
+            img = Image.open(p).convert("RGB")
+            if crop_portrait:
+                iw, ih = img.size
+                cw = int(round(ih * (tile_w / tile_h)))
+                x0 = max(0, (iw - cw) // 2)
+                img = img.crop((x0, 0, x0 + cw, ih))
+            img = img.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+            px = pad + c * (tile_w + pad)
+            py = header_h + pad + r * (tile_h + pad)
+            canvas.paste(img, (px, py))
+            if labels and idx < len(labels):
+                lbl = labels[idx]
+                bb = draw.textbbox((0, 0), lbl, font=font_lbl)
+                lw = bb[2] - bb[0] + 22
+                lh = bb[3] - bb[1] + 12
+                draw.rounded_rectangle([px + 10, py + 10, px + 10 + lw, py + 10 + lh], radius=7, fill=(20, 22, 28))
+                draw.text((px + 21, py + 15), lbl, fill=(246, 248, 252), font=font_lbl)
+
         canvas.save(out_path, compress_level=6)
         print(f"[PRESETS] Sheet saved (PIL): {out_path}")
         return
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[PRESETS] PIL fallback ({exc})")
 
-    out_w, out_h = cols * tile_size, rows * tile_size
+    out_w, out_h = cols * tile_w, rows * tile_h
     buf = np.ones((out_h, out_w, 4), dtype=np.float32)
-    buf[:, :, :3] = 0.16
+    buf[:, :, :3] = 0.14
     for idx, p in enumerate(paths):
         im = bpy.data.images.load(str(p), check_existing=False)
-        im.scale(tile_size, tile_size)
-        px = np.array(im.pixels[:], dtype=np.float32).reshape((tile_size, tile_size, 4))
+        im.scale(tile_w, tile_h)
+        px = np.array(im.pixels[:], dtype=np.float32).reshape((tile_h, tile_w, 4))
         bpy.data.images.remove(im)
         r, c = divmod(idx, cols)
-        y0 = (rows - 1 - r) * tile_size
-        x0 = c * tile_size
-        buf[y0:y0 + tile_size, x0:x0 + tile_size, :] = px
-
-    out_img = bpy.data.images.new("StudioSheet", width=out_w, height=out_h, alpha=False)
+        y0 = (rows - 1 - r) * tile_h
+        x0 = c * tile_w
+        buf[y0:y0 + tile_h, x0:x0 + tile_w, :] = px
+    out_img = bpy.data.images.new("FinalSheet", width=out_w, height=out_h, alpha=False)
     out_img.pixels.foreach_set(buf.ravel())
     out_img.filepath_raw = str(out_path)
     out_img.file_format = "PNG"
@@ -481,20 +571,32 @@ def render_previews(obj: bpy.types.Object, preview_dir: Path, samples: int, res:
     scene.camera = cam_o
 
     keys = obj.data.shape_keys.key_blocks
-    names = list(PRESET_SCALES.keys())
     preset_paths: List[Path] = []
-    for name in names:
+    preset_labels: List[str] = []
+    for name, label, _ in PRESET_DEFS:
         for kb in keys:
             if kb.name != "Basis":
                 kb.value = 0.0
         keys[name].value = 1.0
         p = preview_dir / f"{name}.png"
         scene.render.filepath = str(p)
-        print(f"[PRESETS] Rendering {name}.png ...")
+        print(f"[PRESETS] Rendering {name}.png ({label}) @ {samples} spp ...")
         bpy.ops.render.render(write_still=True)
         preset_paths.append(p)
+        preset_labels.append(f"{name} ({label})")
 
-    stitch_sheet(preset_paths, preview_dir / "Size_0_to_7_sheet.png", cols=4, rows=2, tile_size=512)
+    stitch_sheet_labeled(
+        preset_paths, preset_labels, preview_dir / "Size_0_to_8_sheet.png",
+        cols=3, rows=3, tile_w=640, tile_h=640,
+        title="Chibi Pretty — Size_0 (Flat) .. Size_8 (Final 3×3)",
+        crop_portrait=False,
+    )
+    stitch_sheet_labeled(
+        preset_paths, preset_labels, preview_dir / "Size_0_to_8_portrait_sheet.png",
+        cols=3, rows=3, tile_w=480, tile_h=640,
+        title="Chibi Pretty — Size_0 (Flat) .. Size_8 (Portrait 3×3)",
+        crop_portrait=True,
+    )
 
     for kb in keys:
         if kb.name != "Basis":
@@ -502,22 +604,29 @@ def render_previews(obj: bpy.types.Object, preview_dir: Path, samples: int, res:
     body_target = Vector((cx, cy, z_min + 0.50 * height))
     dist = 1.72 * height
     angles = [
-        ("front", Vector((cx, cy - dist, z_min + 0.52 * height))),
-        ("threequarter", Vector((cx - 0.68 * dist, cy - 0.73 * dist, z_min + 0.54 * height))),
-        ("profile", Vector((cx - dist, cy, z_min + 0.52 * height))),
-        ("back", Vector((cx, cy + dist, z_min + 0.52 * height))),
+        ("Front", Vector((cx, cy - dist, z_min + 0.52 * height))),
+        ("3/4 Front", Vector((cx - 0.68 * dist, cy - 0.73 * dist, z_min + 0.54 * height))),
+        ("Profile", Vector((cx - dist, cy, z_min + 0.52 * height))),
+        ("Back", Vector((cx, cy + dist, z_min + 0.52 * height))),
     ]
     turn_paths: List[Path] = []
-    for tag, loc in angles:
+    turn_labels: List[str] = []
+    for lbl, loc in angles:
         cam_o.location = loc
         cam_o.rotation_euler = (body_target - loc).to_track_quat("-Z", "Y").to_euler()
-        p = preview_dir / f"_turn_{tag}.png"
+        p = preview_dir / f"_turn_{lbl.replace(' ', '_').replace('/', '_')}.png"
         scene.render.filepath = str(p)
-        print(f"[TURNAROUND] Rendering {tag} ...")
+        print(f"[TURNAROUND] Rendering {lbl} ...")
         bpy.ops.render.render(write_still=True)
         turn_paths.append(p)
+        turn_labels.append(lbl)
 
-    stitch_sheet(turn_paths, preview_dir / "Size_3_turnaround_4angles.png", cols=4, rows=1, tile_size=512)
+    stitch_sheet_labeled(
+        turn_paths, turn_labels, preview_dir / "Size_4_turnaround_4angles.png",
+        cols=4, rows=1, tile_w=512, tile_h=512,
+        title="Chibi Pretty — Size_4 (Basis) 4-Angle Turnaround",
+        crop_portrait=False,
+    )
     for p in turn_paths:
         try:
             p.unlink()
@@ -537,7 +646,7 @@ def main() -> None:
     if not args.no_symmetrize:
         sym_meta, mirror_idx = symmetrize_mesh_kdtree(body)
     mat_count = polish_materials(body)
-    meta = add_symmetric_shape_keys(body, args, mirror_idx)
+    meta = add_ordered_mirror_shape_keys(body, args, mirror_idx)
     if sym_meta is not None:
         meta["symmetry"] = sym_meta
     meta["polished_materials"] = mat_count
@@ -545,10 +654,15 @@ def main() -> None:
     if args.preview_dir:
         render_previews(body, Path(args.preview_dir), args.samples, args.render_res)
 
+    try:
+        bpy.ops.file.pack_all()
+    except Exception:
+        pass
+
     out_blend = Path(args.out).resolve()
     out_blend.parent.mkdir(parents=True, exist_ok=True)
-    bpy.ops.wm.save_as_mainfile(filepath=str(out_blend))
-    print(f"[PRESETS] Saved .blend: {out_blend}")
+    bpy.ops.wm.save_as_mainfile(filepath=str(out_blend), compress=True)
+    print(f"[PRESETS] Saved packed .blend: {out_blend}")
 
     if args.out_glb:
         out_glb = Path(args.out_glb).resolve()
@@ -564,7 +678,7 @@ def main() -> None:
             export_morph_normal=True,
             export_skins=True,
         )
-        print(f"[PRESETS] Exported .glb with Shape Keys: {out_glb}")
+        print(f"[PRESETS] Exported .glb with ordered Shape Keys: {out_glb}")
 
     meta_path = out_blend.with_suffix(".morphs.json")
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
