@@ -2,16 +2,17 @@
 """
 add_chest_size_presets.py
 =========================
-Stylized mannequin/figurine enhancer and Size_0..Size_7 Shape Key generator
-for Blender 4.2 - 5.3+:
-  1. Optional full-body bilateral L/R symmetrization (native mathutils.kdtree.KDTree).
-  2. Smooth, harmonious, strictly symmetric Shape Keys (Size_0 .. Size_7) with
-     continuous C-inf Gaussian blending across X=0 (zero seam/pinch) and
-     anisotropic lateral/vertical falloff for balanced proportions on every preset.
-  3. Subtle studio material/texture polish (AgX-friendly saturation/contrast,
-     gentle SSS porcelain feel, soft coat, clean color spaces, normal strength).
-  4. Full-headroom 3/4 studio camera auto-framed from real world bounding box,
-     refined warm-slate studio backdrop, 3-point softbox lighting, and crisp 4x2 sheet.
+Studio-master figurine polish & mirror-exact Size_0..Size_7 Shape Key generator
+for Blender 4.2 - 5.3+ (ready as a clean base for Step 2):
+  1. Full-body UV-safe bilateral L/R symmetrization (native mathutils.kdtree.KDTree)
+     with before/after symmetry verification.
+  2. Smooth, balanced, mirror-verified Shape Keys (Size_0 .. Size_7) with
+     anisotropic continuous Gaussian blending across X=0 (zero seam/pinch) AND
+     explicit mirror-averaging of Shape Key deltas for exact L/R symmetry on every preset.
+  3. Rich studio figurine shading (AgX-calibrated tone/contrast, balanced porcelain SSS,
+     soft coat, clean color spaces, calibrated normal strength, zero blown highlights).
+  4. Full-headroom 3/4 studio renders (64 spp @ 1024px), 4x2 contact sheet
+     (Size_0_to_7_sheet.png), and 4-angle turnaround sheet (Size_3_turnaround_4angles.png).
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Tuple
+from typing import Dict, List, Tuple
 
 import bpy
 import numpy as np
@@ -46,7 +47,7 @@ def smoothstep01(t: np.ndarray) -> np.ndarray:
 
 def parse_args() -> argparse.Namespace:
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    p = argparse.ArgumentParser(description="Enhance proportions, shading, and create Size_0..Size_7 Shape Keys")
+    p = argparse.ArgumentParser(description="Mirror-exact figurine polish and Size_0..Size_7 Shape Keys")
     p.add_argument("--input", default="", help="Optional .glb/.gltf input (omit if opening .blend directly)")
     p.add_argument("--out", default="model_size_presets.blend", help="Output .blend path")
     p.add_argument("--out-glb", default="model_size_presets.glb", help="Output .glb path with morph targets")
@@ -56,9 +57,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--anchor-z", type=float, default=0.0, help="Override anchor Z (0 = auto)")
     p.add_argument("--radius", type=float, default=0.0, help="Override Gaussian influence radius (0 = auto from height)")
     p.add_argument("--no-symmetrize", action="store_true", help="Skip full-body L/R symmetrization pass")
-    p.add_argument("--preview-dir", default="", help="Optional directory to render Size_0..Size_7 PNG previews")
-    p.add_argument("--samples", type=int, default=48, help="Cycles samples for preview renders")
-    p.add_argument("--render-res", type=int, default=960, help="Square resolution for preview renders")
+    p.add_argument("--preview-dir", default="", help="Optional directory to render preview PNGs and sheets")
+    p.add_argument("--samples", type=int, default=64, help="Cycles samples for preview renders")
+    p.add_argument("--render-res", type=int, default=1024, help="Square resolution for preview renders")
     return p.parse_args(argv)
 
 
@@ -71,7 +72,7 @@ def pick_body_mesh(mesh_name: str) -> bpy.types.Object:
     return sorted(meshes, key=lambda o: len(o.data.vertices), reverse=True)[0]
 
 
-def symmetrize_mesh_kdtree(obj: bpy.types.Object) -> dict:
+def symmetrize_mesh_kdtree(obj: bpy.types.Object) -> Tuple[dict, np.ndarray]:
     mesh = obj.data
     nv = len(mesh.vertices)
     co = np.empty(nv * 3, dtype=np.float32)
@@ -80,24 +81,29 @@ def symmetrize_mesh_kdtree(obj: bpy.types.Object) -> dict:
 
     z_min, z_max = float(co[:, 2].min()), float(co[:, 2].max())
     height = max(z_max - z_min, 1e-6)
-    tol = 0.008 * height
+    tol = 0.012 * height
+    mid_eps = 0.0004 * height
 
     kd = KDTree(nv)
     for i in range(nv):
         kd.insert((float(co[i, 0]), float(co[i, 1]), float(co[i, 2])), i)
     kd.balance()
 
+    mirror_idx = np.full(nv, -1, dtype=np.int32)
     new_co = co.copy()
+    err_before: List[float] = []
     matched = 0
-    err_before = []
 
     for i in range(nv):
         x, y, z = float(co[i, 0]), float(co[i, 1]), float(co[i, 2])
-        if abs(x) < 0.0005 * height:
+        if abs(x) < mid_eps:
             new_co[i, 0] = 0.0
+            mirror_idx[i] = i
+            matched += 1
             continue
         loc, idx, dist = kd.find((-x, y, z))
         if dist <= tol:
+            mirror_idx[i] = idx
             matched += 1
             err_before.append(dist)
             mx = 0.5 * (abs(x) + abs(loc[0]))
@@ -107,19 +113,49 @@ def symmetrize_mesh_kdtree(obj: bpy.types.Object) -> dict:
             new_co[i, 1] = my
             new_co[i, 2] = mz
 
+    exact_pairs = 0
+    for i in range(nv):
+        j = int(mirror_idx[i])
+        if j > i and mirror_idx[j] == i:
+            mx = 0.5 * (abs(new_co[i, 0]) + abs(new_co[j, 0]))
+            my = 0.5 * (new_co[i, 1] + new_co[j, 1])
+            mz = 0.5 * (new_co[i, 2] + new_co[j, 2])
+            sx = 1.0 if co[i, 0] >= 0.0 else -1.0
+            new_co[i] = (sx * mx, my, mz)
+            new_co[j] = (-sx * mx, my, mz)
+            exact_pairs += 1
+
+    kd2 = KDTree(nv)
+    for i in range(nv):
+        kd2.insert((float(new_co[i, 0]), float(new_co[i, 1]), float(new_co[i, 2])), i)
+    kd2.balance()
+    err_after: List[float] = []
+    sample_step = max(1, nv // 20000)
+    for i in range(0, nv, sample_step):
+        x, y, z = float(new_co[i, 0]), float(new_co[i, 1]), float(new_co[i, 2])
+        _, _, d = kd2.find((-x, y, z))
+        err_after.append(d)
+
     mesh.vertices.foreach_set("co", new_co.ravel())
     if hasattr(mesh, "polygons") and len(mesh.polygons) > 0:
-        smooth_flags = np.ones(len(mesh.polygons), dtype=bool)
-        mesh.polygons.foreach_set("use_smooth", smooth_flags)
+        mesh.polygons.foreach_set("use_smooth", np.ones(len(mesh.polygons), dtype=bool))
     mesh.update()
 
     mean_before = float(np.mean(err_before)) if err_before else 0.0
-    print(f"[SYMMETRY] matched={matched}/{nv}, mean_asym_before={mean_before:.5f} (height={height:.4f})")
+    mean_after = float(np.mean(err_after)) if err_after else 0.0
+    max_after = float(np.max(err_after)) if err_after else 0.0
+    print(
+        f"[SYMMETRY] matched={matched}/{nv} ({exact_pairs} exact pairs) | "
+        f"mean_before={mean_before:.6f} -> mean_after={mean_after:.6f}, max_after={max_after:.6f}"
+    )
     return {
         "matched_vertices": matched,
         "total_vertices": nv,
+        "exact_mirror_pairs": exact_pairs,
         "mean_asymmetry_before_units": round(mean_before, 6),
-    }
+        "mean_asymmetry_after_units": round(mean_after, 6),
+        "max_asymmetry_after_units": round(max_after, 6),
+    }, mirror_idx
 
 
 def polish_materials(obj: bpy.types.Object) -> int:
@@ -138,18 +174,12 @@ def polish_materials(obj: bpy.types.Object) -> int:
                 for lk in n.outputs.get("Color", []).links if "Color" in n.outputs else []:
                     if lk.to_socket.name == "Base Color":
                         is_color_tex = True
-                if is_color_tex:
-                    try:
-                        n.image.colorspace_settings.name = "sRGB"
-                    except Exception:
-                        pass
-                else:
-                    try:
-                        n.image.colorspace_settings.name = "Non-Color"
-                    except Exception:
-                        pass
+                try:
+                    n.image.colorspace_settings.name = "sRGB" if is_color_tex else "Non-Color"
+                except Exception:
+                    pass
             elif n.type == "NORMAL_MAP" and "Strength" in n.inputs:
-                n.inputs["Strength"].default_value = min(float(n.inputs["Strength"].default_value), 0.65)
+                n.inputs["Strength"].default_value = min(float(n.inputs["Strength"].default_value), 0.72)
 
         base_in = bsdf.inputs.get("Base Color")
         if base_in is not None and base_in.is_linked:
@@ -158,24 +188,24 @@ def polish_materials(obj: bpy.types.Object) -> int:
                 hsv = nt.nodes.new("ShaderNodeHueSaturation")
                 hsv.name = "StudioGrade_HSV"
                 hsv.inputs["Hue"].default_value = 0.5
-                hsv.inputs["Saturation"].default_value = 1.18
-                hsv.inputs["Value"].default_value = 0.90
+                hsv.inputs["Saturation"].default_value = 1.24
+                hsv.inputs["Value"].default_value = 0.86
 
                 bc = nt.nodes.new("ShaderNodeBrightContrast")
                 bc.name = "StudioGrade_BC"
                 bc.inputs["Bright"].default_value = -0.02
-                bc.inputs["Contrast"].default_value = 0.08
+                bc.inputs["Contrast"].default_value = 0.10
 
                 nt.links.new(src_sock, hsv.inputs["Color"])
                 nt.links.new(hsv.outputs["Color"], bc.inputs["Color"])
                 nt.links.new(bc.outputs["Color"], base_in)
 
         for sock_name, val in [
-            ("Subsurface Weight", 0.16),
-            ("Subsurface Scale", 0.015),
-            ("Specular IOR Level", 0.48),
-            ("Coat Weight", 0.12),
-            ("Coat Roughness", 0.28),
+            ("Subsurface Weight", 0.18),
+            ("Subsurface Scale", 0.014),
+            ("Specular IOR Level", 0.46),
+            ("Coat Weight", 0.14),
+            ("Coat Roughness", 0.26),
         ]:
             if sock_name in bsdf.inputs and not bsdf.inputs[sock_name].is_linked:
                 try:
@@ -185,13 +215,13 @@ def polish_materials(obj: bpy.types.Object) -> int:
 
         if "Subsurface Radius" in bsdf.inputs and not bsdf.inputs["Subsurface Radius"].is_linked:
             try:
-                bsdf.inputs["Subsurface Radius"].default_value = (1.0, 0.48, 0.34)
+                bsdf.inputs["Subsurface Radius"].default_value = (1.0, 0.46, 0.32)
             except Exception:
                 pass
 
         rough_in = bsdf.inputs.get("Roughness")
         if rough_in is not None and not rough_in.is_linked:
-            rough_in.default_value = 0.40
+            rough_in.default_value = 0.38
 
         touched += 1
     print(f"[SHADING] Polished {touched} Principled BSDF material(s).")
@@ -229,7 +259,7 @@ def detect_anchors(co: np.ndarray, args: argparse.Namespace) -> Tuple[np.ndarray
     return left_anchor, right_anchor, radius, height
 
 
-def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace) -> dict:
+def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace, mirror_idx: np.ndarray | None) -> dict:
     mesh = obj.data
     nv = len(mesh.vertices)
     basis_co = np.empty(nv * 3, dtype=np.float32)
@@ -264,9 +294,7 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace) ->
     w_sum = (wl + wr + 1e-12).astype(np.float32)
     blend_l = (wl / w_sum)[:, None]
     blend_r = (wr / w_sum)[:, None]
-    vec_l = basis_co - left_a[None, :]
-    vec_r = basis_co - right_a[None, :]
-    vec = blend_l * vec_l + blend_r * vec_r
+    vec = blend_l * (basis_co - left_a[None, :]) + blend_r * (basis_co - right_a[None, :])
 
     w_env = np.minimum(1.0, wl + wr).astype(np.float32)
     w = (w_env * region_mask).astype(np.float32)
@@ -275,7 +303,15 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace) ->
     if mesh.shape_keys is None:
         obj.shape_key_add(name="Basis", from_mix=False)
 
-    created = {}
+    valid_pairs = None
+    if mirror_idx is not None:
+        ids = np.arange(nv, dtype=np.int32)
+        m = mirror_idx
+        ok = (m >= 0) & (m < nv)
+        ok = ok & (m[np.where(ok, m, 0)] == ids) & (m > ids)
+        valid_pairs = (ids[ok], m[ok])
+
+    created: Dict[str, dict] = {}
     for name, scale_delta in PRESET_SCALES.items():
         if name in mesh.shape_keys.key_blocks:
             obj.shape_key_remove(mesh.shape_keys.key_blocks[name])
@@ -286,11 +322,32 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace) ->
         disp[:, 1] += (-scale_delta * 0.016 * height) * w
         disp[:, 2] += (-max(0.0, scale_delta) * 0.008 * height) * w
 
+        max_mirror_diff = 0.0
+        if valid_pairs is not None:
+            ia, ib = valid_pairs
+            dx = 0.5 * (disp[ia, 0] - disp[ib, 0])
+            dy = 0.5 * (disp[ia, 1] + disp[ib, 1])
+            dz = 0.5 * (disp[ia, 2] + disp[ib, 2])
+            disp[ia, 0] = dx
+            disp[ib, 0] = -dx
+            disp[ia, 1] = dy
+            disp[ib, 1] = dy
+            disp[ia, 2] = dz
+            disp[ib, 2] = dz
+            diff_x = np.abs(disp[ia, 0] + disp[ib, 0])
+            diff_y = np.abs(disp[ia, 1] - disp[ib, 1])
+            diff_z = np.abs(disp[ia, 2] - disp[ib, 2])
+            max_mirror_diff = float(max(diff_x.max(), diff_y.max(), diff_z.max())) if ia.size > 0 else 0.0
+
         new_co = basis_co + disp
         sk.data.foreach_set("co", new_co.ravel())
         affected = int(np.count_nonzero(w > 0.01))
-        created[name] = {"scale_delta": scale_delta, "affected_vertices": affected}
-        print(f"[PRESETS] Created {name}: delta={scale_delta:+.2f}, affected_verts={affected}")
+        created[name] = {
+            "scale_delta": scale_delta,
+            "affected_vertices": affected,
+            "mirror_max_diff": round(max_mirror_diff, 8),
+        }
+        print(f"[PRESETS] {name}: delta={scale_delta:+.2f}, verts={affected}, mirror_max_diff={max_mirror_diff:.2e}")
 
     mesh.update()
     return {
@@ -298,7 +355,7 @@ def add_symmetric_shape_keys(obj: bpy.types.Object, args: argparse.Namespace) ->
         "left_anchor": [round(float(x), 5) for x in left_a],
         "right_anchor": [round(float(x), 5) for x in right_a],
         "radius_units": round(float(radius), 5),
-        "blend_mode": "anisotropic_continuous_weighted_gaussian",
+        "blend_mode": "anisotropic_mirror_locked_gaussian",
         "presets": created,
     }
 
@@ -311,8 +368,8 @@ def setup_studio_world_and_lights(scene: bpy.types.Scene, target: Vector, height
     nt = world.node_tree
     nt.nodes.clear()
     bg = nt.nodes.new("ShaderNodeBackground")
-    bg.inputs["Color"].default_value = (0.34, 0.35, 0.39, 1.0)
-    bg.inputs["Strength"].default_value = 0.55
+    bg.inputs["Color"].default_value = (0.24, 0.25, 0.29, 1.0)
+    bg.inputs["Strength"].default_value = 0.48
     out = nt.nodes.new("ShaderNodeOutputWorld")
     nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
 
@@ -322,10 +379,11 @@ def setup_studio_world_and_lights(scene: bpy.types.Scene, target: Vector, height
 
     s2 = max(height, 1e-3) ** 2
     specs = [
-        ("PresetLight_Key", Vector((-0.90 * height, -1.30 * height, 0.62 * height)), 1.15 * height, 105.0 * s2, (1.0, 0.96, 0.91)),
-        ("PresetLight_Fill", Vector((1.15 * height, -0.85 * height, 0.28 * height)), 1.45 * height, 42.0 * s2, (0.86, 0.92, 1.0)),
-        ("PresetLight_Rim", Vector((0.60 * height, 1.18 * height, 0.82 * height)), 1.00 * height, 125.0 * s2, (0.98, 0.98, 1.0)),
-        ("PresetLight_Top", Vector((0.0, -0.25 * height, 1.25 * height)), 1.30 * height, 38.0 * s2, (1.0, 0.98, 0.96)),
+        ("PresetLight_Key", Vector((-0.92 * height, -1.32 * height, 0.62 * height)), 1.15 * height, 82.0 * s2, (1.0, 0.96, 0.91)),
+        ("PresetLight_Fill", Vector((1.15 * height, -0.88 * height, 0.28 * height)), 1.45 * height, 34.0 * s2, (0.85, 0.92, 1.0)),
+        ("PresetLight_Rim", Vector((0.60 * height, 1.18 * height, 0.82 * height)), 1.00 * height, 128.0 * s2, (0.98, 0.98, 1.0)),
+        ("PresetLight_RimL", Vector((-0.65 * height, 1.12 * height, 0.72 * height)), 1.05 * height, 92.0 * s2, (0.95, 0.97, 1.0)),
+        ("PresetLight_Top", Vector((0.0, -0.25 * height, 1.28 * height)), 1.30 * height, 28.0 * s2, (1.0, 0.98, 0.96)),
     ]
     for name, offset, size, energy, color in specs:
         ld = bpy.data.lights.new(name, type="AREA")
@@ -339,49 +397,40 @@ def setup_studio_world_and_lights(scene: bpy.types.Scene, target: Vector, height
         lo.rotation_euler = (target - lo.location).to_track_quat("-Z", "Y").to_euler()
 
 
-def build_contact_sheet(preview_dir: Path, names: list[str]) -> Path:
-    cols, rows = 4, 2
-    tile_w, tile_h = 512, 512
-    sheet_path = preview_dir / "Size_0_to_7_sheet.png"
-
+def stitch_sheet(paths: List[Path], out_path: Path, cols: int, rows: int, tile_size: int = 512) -> None:
     try:
-        from PIL import Image, ImageDraw
-        canvas = Image.new("RGB", (cols * tile_w, rows * tile_h), (42, 44, 50))
-        draw = ImageDraw.Draw(canvas)
-        for idx, name in enumerate(names):
+        from PIL import Image
+        canvas = Image.new("RGB", (cols * tile_size, rows * tile_size), (32, 34, 40))
+        for idx, p in enumerate(paths):
             r, c = divmod(idx, cols)
-            img = Image.open(preview_dir / f"{name}.png").convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
-            x0, y0 = c * tile_w, r * tile_h
-            canvas.paste(img, (x0, y0))
-            draw.rectangle([x0 + 10, y0 + 10, x0 + 178, y0 + 38], fill=(22, 24, 30))
-            draw.text((x0 + 18, y0 + 18), f"{name} ({PRESET_SCALES[name]:+.2f})", fill=(242, 244, 248))
-        canvas.save(sheet_path, compress_level=6)
-        print(f"[PRESETS] Contact sheet saved (PIL): {sheet_path}")
-        return sheet_path
-    except Exception as exc:
-        print(f"[PRESETS] PIL unavailable ({exc}), building contact sheet via numpy/Blender...")
+            img = Image.open(p).convert("RGB").resize((tile_size, tile_size), Image.Resampling.LANCZOS)
+            canvas.paste(img, (c * tile_size, r * tile_size))
+        canvas.save(out_path, compress_level=6)
+        print(f"[PRESETS] Sheet saved (PIL): {out_path}")
+        return
+    except Exception:
+        pass
 
-    out_w, out_h = cols * tile_w, rows * tile_h
+    out_w, out_h = cols * tile_size, rows * tile_size
     buf = np.ones((out_h, out_w, 4), dtype=np.float32)
-    buf[:, :, :3] = 0.22
-    for idx, name in enumerate(names):
-        im = bpy.data.images.load(str(preview_dir / f"{name}.png"), check_existing=False)
-        im.scale(tile_w, tile_h)
-        px = np.array(im.pixels[:], dtype=np.float32).reshape((tile_h, tile_w, 4))
+    buf[:, :, :3] = 0.16
+    for idx, p in enumerate(paths):
+        im = bpy.data.images.load(str(p), check_existing=False)
+        im.scale(tile_size, tile_size)
+        px = np.array(im.pixels[:], dtype=np.float32).reshape((tile_size, tile_size, 4))
         bpy.data.images.remove(im)
         r, c = divmod(idx, cols)
-        y0 = (rows - 1 - r) * tile_h
-        x0 = c * tile_w
-        buf[y0:y0 + tile_h, x0:x0 + tile_w, :] = px
+        y0 = (rows - 1 - r) * tile_size
+        x0 = c * tile_size
+        buf[y0:y0 + tile_size, x0:x0 + tile_size, :] = px
 
-    out_img = bpy.data.images.new("SizeSheet", width=out_w, height=out_h, alpha=False)
+    out_img = bpy.data.images.new("StudioSheet", width=out_w, height=out_h, alpha=False)
     out_img.pixels.foreach_set(buf.ravel())
-    out_img.filepath_raw = str(sheet_path)
+    out_img.filepath_raw = str(out_path)
     out_img.file_format = "PNG"
     out_img.save()
     bpy.data.images.remove(out_img)
-    print(f"[PRESETS] Contact sheet saved (Blender): {sheet_path}")
-    return sheet_path
+    print(f"[PRESETS] Sheet saved (Blender): {out_path}")
 
 
 def render_previews(obj: bpy.types.Object, preview_dir: Path, samples: int, res: int) -> None:
@@ -402,7 +451,7 @@ def render_previews(obj: bpy.types.Object, preview_dir: Path, samples: int, res:
     except Exception:
         scene.view_settings.view_transform = "Filmic"
         scene.view_settings.look = "None"
-    scene.view_settings.exposure = 0.0
+    scene.view_settings.exposure = -0.15
 
     scene.render.resolution_x = scene.render.resolution_y = res
     scene.render.image_settings.file_format = "PNG"
@@ -427,27 +476,53 @@ def render_previews(obj: bpy.types.Object, preview_dir: Path, samples: int, res:
     cam_d.clip_end = 100.0 * height
     cam_o = bpy.data.objects.new("PresetCam", cam_d)
     scene.collection.objects.link(cam_o)
-    cam_o.location = Vector((cx - 0.36 * height, cy - 1.15 * height, z_min + 0.72 * height))
+    cam_o.location = Vector((cx - 0.36 * height, cy - 1.16 * height, z_min + 0.72 * height))
     cam_o.rotation_euler = (target - cam_o.location).to_track_quat("-Z", "Y").to_euler()
     scene.camera = cam_o
-    print(f"[PRESETS] Camera at {tuple(round(v, 3) for v in cam_o.location)} -> target {tuple(round(v, 3) for v in target)} (height={height:.3f})")
 
     keys = obj.data.shape_keys.key_blocks
     names = list(PRESET_SCALES.keys())
+    preset_paths: List[Path] = []
     for name in names:
         for kb in keys:
             if kb.name != "Basis":
                 kb.value = 0.0
         keys[name].value = 1.0
-        scene.render.filepath = str(preview_dir / f"{name}.png")
+        p = preview_dir / f"{name}.png"
+        scene.render.filepath = str(p)
         print(f"[PRESETS] Rendering {name}.png ...")
         bpy.ops.render.render(write_still=True)
+        preset_paths.append(p)
+
+    stitch_sheet(preset_paths, preview_dir / "Size_0_to_7_sheet.png", cols=4, rows=2, tile_size=512)
 
     for kb in keys:
         if kb.name != "Basis":
             kb.value = 0.0
+    body_target = Vector((cx, cy, z_min + 0.50 * height))
+    dist = 1.72 * height
+    angles = [
+        ("front", Vector((cx, cy - dist, z_min + 0.52 * height))),
+        ("threequarter", Vector((cx - 0.68 * dist, cy - 0.73 * dist, z_min + 0.54 * height))),
+        ("profile", Vector((cx - dist, cy, z_min + 0.52 * height))),
+        ("back", Vector((cx, cy + dist, z_min + 0.52 * height))),
+    ]
+    turn_paths: List[Path] = []
+    for tag, loc in angles:
+        cam_o.location = loc
+        cam_o.rotation_euler = (body_target - loc).to_track_quat("-Z", "Y").to_euler()
+        p = preview_dir / f"_turn_{tag}.png"
+        scene.render.filepath = str(p)
+        print(f"[TURNAROUND] Rendering {tag} ...")
+        bpy.ops.render.render(write_still=True)
+        turn_paths.append(p)
 
-    build_contact_sheet(preview_dir, names)
+    stitch_sheet(turn_paths, preview_dir / "Size_3_turnaround_4angles.png", cols=4, rows=1, tile_size=512)
+    for p in turn_paths:
+        try:
+            p.unlink()
+        except Exception:
+            pass
 
 
 def main() -> None:
@@ -457,9 +532,12 @@ def main() -> None:
         bpy.ops.import_scene.gltf(filepath=args.input)
 
     body = pick_body_mesh(args.mesh_name)
-    sym_meta = None if args.no_symmetrize else symmetrize_mesh_kdtree(body)
+    sym_meta = None
+    mirror_idx = None
+    if not args.no_symmetrize:
+        sym_meta, mirror_idx = symmetrize_mesh_kdtree(body)
     mat_count = polish_materials(body)
-    meta = add_symmetric_shape_keys(body, args)
+    meta = add_symmetric_shape_keys(body, args, mirror_idx)
     if sym_meta is not None:
         meta["symmetry"] = sym_meta
     meta["polished_materials"] = mat_count
