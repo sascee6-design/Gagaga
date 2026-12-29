@@ -70,8 +70,8 @@ jobs:
             --out-glb /tmp/out/Chibi_pretty_size_presets.glb \
             --radius "$RADIUS" \
             --preview-dir /tmp/out/previews \
-            --samples 32 \
-            --render-res 800
+            --samples 128 \
+            --render-res 1024
 
       - name: Publish outputs to GitHub Release
         shell: bash
