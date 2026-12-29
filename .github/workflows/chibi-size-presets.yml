@@ -1,0 +1,96 @@
+name: Chibi Size Presets (Size_0..Size_7)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "Release tag containing source .glb"
+        required: false
+        default: "v0.2.0"
+      source_asset:
+        description: "Source .glb asset filename"
+        required: false
+        default: "Chibi_pretty.glb"
+      output_tag:
+        description: "Target GitHub Release tag"
+        required: false
+        default: "v0.6.0-size-presets"
+      radius:
+        description: "Gaussian influence radius (0 = auto)"
+        required: false
+        default: "0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-size-presets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Update Ubuntu and install latest stable Blender
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            curl jq xz-utils ca-certificates \
+            libx11-6 libxi6 libxfixes3 libxrender1 libxxf86vm1 libxkbcommon0 \
+            libsm6 libice6 libgl1 libglu1-mesa libegl1 libgomp1 libfontconfig1
+          BL_VER=$(curl -fsSL https://download.blender.org/release/ | grep -oE 'Blender[0-9]+\.[0-9]+/' | sort -Vu | tail -n 1 | tr -d '/')
+          BL_TAR=$(curl -fsSL "https://download.blender.org/release/${BL_VER}/" | grep -oE 'blender-[0-9]+\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz' | sort -Vu | tail -n 1)
+          curl -fL "https://download.blender.org/release/${BL_VER}/${BL_TAR}" -o /tmp/blender.tar.xz
+          sudo mkdir -p /opt/blender
+          sudo tar -xf /tmp/blender.tar.xz -C /opt/blender --strip-components=1
+          sudo ln -sf /opt/blender/blender /usr/local/bin/blender
+          rm -f /tmp/blender.tar.xz
+          blender --version
+
+      - name: Download source model from GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/work /tmp/out /tmp/out/previews
+          SRC_TAG="${{ inputs.source_tag || 'v0.2.0' }}"
+          SRC_ASSET="${{ inputs.source_asset || 'Chibi_pretty.glb' }}"
+          GH_TOKEN="${{ github.token }}" gh release download "$SRC_TAG" --repo "${{ github.repository }}" --pattern "$SRC_ASSET" --output /tmp/work/input.glb
+
+      - name: Run add_chest_size_presets.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          RADIUS="${{ inputs.radius || '0.0' }}"
+          blender --background --factory-startup --python add_chest_size_presets.py -- \
+            --input /tmp/work/input.glb \
+            --out /tmp/out/Chibi_pretty_size_presets.blend \
+            --out-glb /tmp/out/Chibi_pretty_size_presets.glb \
+            --radius "$RADIUS" \
+            --preview-dir /tmp/out/previews \
+            --samples 32 \
+            --render-res 800
+
+      - name: Publish outputs to GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_TAG="${{ inputs.output_tag || 'v0.6.0-size-presets' }}"
+          cp /tmp/out/previews/Size_*.png /tmp/out/ || true
+          if GH_TOKEN="${{ github.token }}" gh release view "$OUT_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            GH_TOKEN="${{ github.token }}" gh release upload "$OUT_TAG" --repo "${{ github.repository }}" --clobber \
+              /tmp/out/Chibi_pretty_size_presets.blend \
+              /tmp/out/Chibi_pretty_size_presets.glb \
+              /tmp/out/Chibi_pretty_size_presets.morphs.json \
+              /tmp/out/Size_*.png
+          else
+            GH_TOKEN="${{ github.token }}" gh release create "$OUT_TAG" --repo "${{ github.repository }}" \
+              --title "Chibi Size Presets ($OUT_TAG)" \
+              --notes "Automated Size_0..Size_7 symmetric Shape Keys build." \
+              /tmp/out/Chibi_pretty_size_presets.blend \
+              /tmp/out/Chibi_pretty_size_presets.glb \
+              /tmp/out/Chibi_pretty_size_presets.morphs.json \
+              /tmp/out/Size_*.png
+          fi
